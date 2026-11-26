@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { TW_VIEW_BOX, TW_COUNTIES, TW_TOWNS } from '@/lib/tw-map-paths';
+import { TW_VIEW_BOX, TW_COUNTIES } from '@/lib/tw-map-paths';
 import { townsOfCounty, countyTownsBBox } from '@/lib/town-county-mapping';
 
 interface DistrictNode {
@@ -56,9 +56,16 @@ const FILTERS: Record<FilterType, { label: string; params: string }> = {
 // 離島座標遠, 單獨縮繪在右下角 inset
 const OFFSHORE = ['澎湖縣', '金門縣', '連江縣'];
 
+// 縣市標籤位移 (SVG 單位) — 解決地理包含/相鄰造成的重疊
+// 台北市被新北市包住 → 台北往上偏; 嘉義市在嘉義縣內 (兩者重心幾乎重合) → 嘉義市大幅往下偏
+const COUNTY_LABEL_OFFSET: Record<string, { dx: number; dy: number }> = {
+  '台北市': { dx: 0, dy: -10 },
+  '嘉義市': { dx: -6, dy: -8 },
+};
+
 function colorFor(val: number, max: number): string {
   if (val <= 0) return '#E8E4DA';
-  const t = Math.min(1, val / Math.max(max, 1));
+  const t = Math.min(1, val / max);
   // cream → forest green 漸層 (品牌色系)
   const stops: Array<[number, number, number]> = [
     [232, 228, 218],
@@ -76,6 +83,20 @@ function colorFor(val: number, max: number): string {
   return `rgb(${Math.round(c[0] + (d[0] - c[0]) * f)},${Math.round(c[1] + (d[1] - c[1]) * f)},${Math.round(c[2] + (d[2] - c[2]) * f)})`;
 }
 
+/**
+ * 標籤字色 — 深色字 + 亮色描邊 (paintOrder=stroke, 描邊只 0.9 unit ≈ 2px)。
+ *
+ * 為什麼不用「依亮度選白字或深字」: 綠色漸層中段 (rgb(77,124,88) 附近)
+ * 對白字只有 2.1:1, 對深字只有 2.2:1 — 兩種單色都過不了門檻,
+ * 因為這個亮度區間剛好卡在白與深的中間 (perceived luminance ≈ 0.2)。
+ *
+ * 解法是讓字不依賴填色對比: 深色字芯 + 亮色外框。
+ * 視覺上字變成「深字鑲在亮框中」, 亮框提供輪廓, 深字在框內對比 ~13:1。
+ */
+function labelStyle(_bg: string): { fill: string; stroke: string } {
+  return { fill: '#16351F', stroke: '#FBF8F3' };
+}
+
 function StatCard({ label, value, sub }: { label: string; value: string | number; sub?: string }) {
   return (
     <div className="bg-white rounded border border-ink-100 px-4 py-3">
@@ -91,21 +112,39 @@ export default function MapDashboardPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterType>('all');
+  const [reloadKey, setReloadKey] = useState(0);
   const [selectedCounty, setSelectedCounty] = useState<string | null>(null);
   const [hover, setHover] = useState<{ x: number; y: number; lines: string[] } | null>(null);
+  // 地圖容器尺寸 — 用於 tooltip 邊界限制
+  const mapBoxRef = useRef<HTMLDivElement | null>(null);
+  const [mapBox, setMapBox] = useState({ w: 800, h: 600 });
+
+  useEffect(() => {
+    const el = mapBoxRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      setMapBox({ w: el.clientWidth, h: el.clientHeight });
+    });
+    ro.observe(el);
+    setMapBox({ w: el.clientWidth, h: el.clientHeight });
+    return () => ro.disconnect();
+  }, [stats, selectedCounty]);
 
   useEffect(() => {
     setLoading(true);
     setError(null);
     fetch(`/admin/api/map-stats?${FILTERS[filter].params}`, { credentials: 'include' })
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`伺服器回應 ${r.status}`);
+        return r.json();
+      })
       .then((data) => {
         if (data.ok) setStats(data);
-        else setError(data.error || 'API 錯誤');
+        else setError(data.error || 'API 回傳錯誤');
       })
-      .catch((e) => setError(String(e)))
+      .catch((e) => setError(`無法載入地圖資料：${e.message || '網路錯誤'}`))
       .finally(() => setLoading(false));
-  }, [filter]);
+  }, [filter, reloadKey]);
 
   const countyList = useMemo(() => {
     if (!stats) return [];
@@ -166,8 +205,8 @@ export default function MapDashboardPage() {
         <div className="text-center">
           <div className="text-red-600 mb-3">{error || '資料載入失敗'}</div>
           <button
-            onClick={() => setFilter((f) => f)}
-            className="text-sm text-ink-500 underline"
+            onClick={() => setReloadKey((k) => k + 1)}
+            className="text-sm text-ink-500 underline hover:text-ink-800"
           >
             重新載入
           </button>
@@ -250,7 +289,7 @@ export default function MapDashboardPage() {
               </div>
             )}
 
-            <div className="relative">
+            <div className="relative" ref={mapBoxRef}>
               {/* 限制地圖高度, 避免台灣長形地圖佔滿整頁需捲動 */}
               <div className="w-full max-h-[70vh] flex items-center justify-center">
               <svg
@@ -269,13 +308,14 @@ export default function MapDashboardPage() {
                             d={town.path}
                             fill={colorFor(n, maxTown)}
                             stroke="#FBF8F3"
-                            strokeWidth={0.8}
+                            strokeWidth={1.3}
                             className="cursor-pointer hover:opacity-80 transition-opacity"
                             onMouseMove={(e) => {
-                              const r = (e.currentTarget.ownerSVGElement as SVGSVGElement).getBoundingClientRect();
+                              const box = mapBoxRef.current?.getBoundingClientRect();
+                              if (!box) return;
                               setHover({
-                                x: e.clientX - r.left,
-                                y: e.clientY - r.top,
+                                x: e.clientX - box.left,
+                                y: e.clientY - box.top,
                                 lines: [
                                   town.name,
                                   `潛在客人 ${n} 家`,
@@ -285,7 +325,10 @@ export default function MapDashboardPage() {
                               });
                             }}
                           />
-                          {n > 0 && (
+                          {n > 0 && (() => {
+                            const bg = colorFor(n, maxTown);
+                            const ls = labelStyle(bg);
+                            return (
                             <text
                               x={town.cx}
                               y={town.cy}
@@ -294,14 +337,15 @@ export default function MapDashboardPage() {
                               className="pointer-events-none"
                               fontSize={Math.max(7, Math.min(13, 4 + Math.log2(n + 1) * 2.4))}
                               fontWeight={700}
-                              fill="#FBF8F3"
-                              stroke="#1F3A2A"
-                              strokeWidth={0.8}
+                              fill={ls.fill}
+                              stroke={ls.stroke}
+                              strokeWidth={1.3}
                               paintOrder="stroke"
                             >
                               {n}
                             </text>
-                          )}
+                            );
+                          })()}
                         </g>
                       );
                     })
@@ -318,10 +362,11 @@ export default function MapDashboardPage() {
                             className="cursor-pointer hover:opacity-80 transition-opacity"
                             onClick={() => setSelectedCounty(county.name)}
                             onMouseMove={(e) => {
-                              const r = (e.currentTarget.ownerSVGElement as SVGSVGElement).getBoundingClientRect();
+                              const box = mapBoxRef.current?.getBoundingClientRect();
+                              if (!box) return;
                               setHover({
-                                x: e.clientX - r.left,
-                                y: e.clientY - r.top,
+                                x: e.clientX - box.left,
+                                y: e.clientY - box.top,
                                 lines: [
                                   county.name,
                                   `潛在客人 ${n} 家`,
@@ -331,23 +376,28 @@ export default function MapDashboardPage() {
                               });
                             }}
                           />
-                          {n > 0 && (
+                          {n > 0 && (() => {
+                            const off = COUNTY_LABEL_OFFSET[county.name] ?? { dx: 0, dy: 0 };
+                            const bg = colorFor(n, maxCounty);
+                            const ls = labelStyle(bg);
+                            return (
                             <text
-                              x={county.cx}
-                              y={county.cy}
+                              x={county.cx + off.dx}
+                              y={county.cy + off.dy}
                               textAnchor="middle"
                               dominantBaseline="central"
                               className="pointer-events-none"
                               fontSize={Math.max(8, Math.min(16, 5 + Math.log2(n + 1) * 2.6))}
                               fontWeight={700}
-                              fill="#FBF8F3"
-                              stroke="#1F3A2A"
-                              strokeWidth={0.9}
+                              fill={ls.fill}
+                              stroke={ls.stroke}
+                              strokeWidth={1.6}
                               paintOrder="stroke"
                             >
                               {n}
                             </text>
-                          )}
+                            );
+                          })()}
                         </g>
                       );
                     })}
@@ -379,7 +429,10 @@ export default function MapDashboardPage() {
                               >
                                 <title>{`${c.name}: ${n} 家`}</title>
                               </path>
-                              {n > 0 && (
+                              {n > 0 && (() => {
+                                const bg = colorFor(n, maxCounty);
+                                const ls = labelStyle(bg);
+                                return (
                                 <text
                                   x={c.cx}
                                   y={c.cy}
@@ -388,14 +441,15 @@ export default function MapDashboardPage() {
                                   className="pointer-events-none"
                                   fontSize={11}
                                   fontWeight={700}
-                                  fill="#FBF8F3"
-                                  stroke="#1F3A2A"
-                                  strokeWidth={1.2}
+                                  fill={ls.fill}
+                                  stroke={ls.stroke}
+                                  strokeWidth={1.6}
                                   paintOrder="stroke"
                                 >
                                   {n}
                                 </text>
-                              )}
+                                );
+                              })()}
                             </g>
                           );
                         })}
@@ -435,13 +489,13 @@ export default function MapDashboardPage() {
                 </>
               )}
 
-              {/* Tooltip */}
+              {/* Tooltip — 座標相對容器, 需扣掉 SVG 偏移並限制不超出右/下邊界 */}
               {hover && (
                 <div
                   className="absolute pointer-events-none bg-ink-900 text-cream-50 text-xs rounded px-2 py-1.5 shadow-lg whitespace-nowrap z-10"
                   style={{
-                    left: Math.min(hover.x + 12, 9999),
-                    top: Math.max(hover.y - 10, 0),
+                    left: Math.max(0, Math.min(hover.x + 12, mapBox.w - 150)),
+                    top: Math.max(0, Math.min(hover.y - 10, mapBox.h - 80)),
                   }}
                 >
                   {hover.lines.map((l, i) => (
@@ -474,8 +528,8 @@ export default function MapDashboardPage() {
             {/* 縣市排行 */}
             <div className="bg-white rounded border border-ink-100 p-4">
               <h3 className="text-sm font-semibold text-ink-800 mb-3">縣市排行</h3>
-              <div className="space-y-1">
-                {countyList.slice(0, 12).map((c) => (
+              <div className="space-y-1 max-h-[420px] overflow-y-auto pr-1">
+                {countyList.map((c, i) => (
                   <button
                     key={c.name}
                     onClick={() => setSelectedCounty(c.name)}
@@ -484,7 +538,7 @@ export default function MapDashboardPage() {
                     }`}
                   >
                     <span className="w-6 shrink-0 text-ink-500">
-                      {countyList.indexOf(c) + 1}
+                      {i + 1}
                     </span>
                     <span className="flex-1 text-ink-800 truncate">{c.name}</span>
                     <span className="font-semibold text-ink-800">{c.potential}</span>
