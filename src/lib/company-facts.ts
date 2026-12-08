@@ -12,6 +12,27 @@
 
 export const SITE_URL = "https://goodland-food.vercel.app";
 
+/**
+ * 經濟部公司登記（公開資料，查詢自台灣工商服務資訊網 twbi.com.tw/company/335776）
+ * 查詢日期：2026-12-08
+ *
+ * 注意：以下是「公司登記地址」，不等於實際營業或收件地址。
+ * 公司尚未提供實際營業地址與電話 → 仍保持 null。
+ */
+export const REGISTRY = {
+  source: "經濟部公司登記",
+  sourceUrl: "https://twbi.com.tw/company/335776",
+  queriedAt: "2026-12-08",
+  unifiedNumber: "82945771",
+  responsiblePerson: "董家威",
+  registeredAddress: "新竹市東區埔頂里慈雲路118號7樓之9",
+  approvedOn: "2020-12-02",
+  registrationAuthority: "經濟部中部辦公室",
+  capitalAmountTwd: 100000,
+  /** 有進出口廠商登記，與進口茶葉／淡奶業務一致 */
+  hasImportExportRegistration: true,
+} as const;
+
 export const COMPANY = {
   legalName: "甘田食品科技股份有限公司",
   legalNameEn: "Goodland Food Technology Co., Ltd.",
@@ -21,6 +42,11 @@ export const COMPANY = {
   productBrandEn: "3:30",
   slogan: "讓你甘甜",
   founded: "2017",
+  /**
+   * 品牌創立年份 2017，但公司設立登記核准日為 2020-12-02。
+   * 兩者並存，勿混用 — 對外說明時要分清楚。
+   */
+  foundedNote: "品牌創立於 2017 年，公司設立登記核准於 2020 年 12 月 2 日。",
   description:
     "甘田食品科技是一家專注港式茶飲文化的食品科技公司。從進口斯里蘭卡茶葉與立陶宛奶製品起家，發展自有品牌「三點三」拼配茶、立陶宛淡奶，以及全球首創的快速煮茶機。",
   email: "hello@goodland-food.com",
@@ -79,6 +105,47 @@ export const COMPANY = {
       "提供可穩定供應的港式茶飲原料（茶葉、淡奶）與高效率沖煮設備，協助店家標準化出品品質、降低訓練成本。",
   },
   retailChannels: ["蝦皮 Shopee", "momo", "PChome", "Yahoo 購物"],
+  /**
+   * FAQ — 這是 GEO 最重要的一塊。
+   * 寫法要求：每一則都用「問句」開頭（AI 助手常直接抓問句+答案），
+   * 答案第一句就給結論，不要先鋪陳。這是 GEO 與 SEO 都吃的格式。
+   *
+   * 規則：答案必須可從上面的事實推導，不得出現新的、未驗證的數字或承諾。
+   */
+  faq: [
+    {
+      q: "甘田食品科技是做什麼的？",
+      a: "甘田食品科技是專注港式茶飲文化的食品科技公司，提供三項產品線：三點三斯里蘭卡拼配茶、立陶宛淡奶，以及全球首創的快速煮茶機。並以 B2B 方式供應港式茶餐廳、冰室、飲茶店、便利商店與食品通路。",
+    },
+    {
+      q: "快速煮茶機跟一般煮茶爐有什麼不同？",
+      a: "全球首創「上煮下保溫」一體式結構。煮茶時間 8 分鐘、一次可出 2 壼、高腳出茶免傾倒不滴灑。茶膽為食品級不鏽鋼可拆洗，支援即沖茶包、拼配散茶與茶磚，附獨立包裝茶包專用槽位。",
+    },
+    {
+      q: "三點三拼配茶的茶葉來自哪裡？",
+      a: "來自斯里蘭卡中低海拔茶園，以五種茶葉比例拼配，重現 1960 年代香港茶餐廳的茶膽風味。獨立茶包每包 8g、20 包一盒，冷萃與熱沖兩用。",
+    },
+    {
+      q: "立陶宛淡奶為什麼由台灣的甘田代理？",
+      a: "立陶宛奶製品出口中國受阻後，甘田於 2021 年接手代理通路。淡奶以立陶宛當地牧場低脂鮮乳低溫蒸發而成，為港式奶茶專用比例。",
+    },
+    {
+      q: "甘田的公司登記資料是哪裡？",
+      a: "公司全名為甘田食品科技股份有限公司（Goodland Food Technology Co., Ltd.），統一編號 82945771，負責人董家威，設立登記核准於 2020 年 12 月 2 日，登記機關為經濟部中部辦公室。品牌創立於 2017 年。",
+    },
+    {
+      q: "可以買到三點三的產品嗎？有哪些通路？",
+      a: "可以。零售通路包括蝦皮 Shopee、momo、PChome 與 Yahoo 購物；B2B 採購可透過 Email hello@goodland-food.com 洽詢。",
+    },
+    {
+      q: "甘田有在哪些媒體被報導過？",
+      a: "包括香港經濟日報（食品創新科技公司研港式奶茶沖茶機）、TVBS（立陶宛奶水卡關中國，台廠甘田接手）、自由時報（台廠自製港式奶茶機 8 分鐘沖出茶餐廳味道）、FocusTaiwan（Taiwan firm steps in for Lithuanian milk），以及 2019 年上海國際食品展立陶宛館首次國際曝光。",
+    },
+    {
+      q: "甘田做的是原料還是設備？可以只買其中一項嗎？",
+      a: "兩者都有。原料端為茶葉與淡奶（可零售或 B2B 供應），設備端為快速煮茶機。廠商可依需求只採購原料或設備，設備並不強制綁定原料。",
+    },
+  ],
 } as const;
 
 /** 對外可用的完整聯絡事實（給 schema / 機器可讀檔用） */
@@ -158,6 +225,37 @@ export function webSiteJsonLd() {
   };
 }
 
+/** FAQPage schema — 讓搜尋引擎/AI 直接抓到問答配對 */
+export function faqPageJsonLd() {
+  return {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "@id": `${SITE_URL}/#faq`,
+    mainEntity: COMPANY.faq.map((item) => ({
+      "@type": "Question",
+      name: item.q,
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: item.a,
+      },
+    })),
+  };
+}
+
+/** BreadcrumbList schema — 麵包屑，強化站內結構理解 */
+export function breadcrumbJsonLd(trail: { name: string; path: string }[]) {
+  return {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    itemListElement: trail.map((t, i) => ({
+      "@type": "ListItem",
+      position: i + 1,
+      name: t.name,
+      item: `${SITE_URL}${t.path}`,
+    })),
+  };
+}
+
 /** llms.txt 內容（純文字，給 AI 讀） */
 export function llmsTxt(): string {
   const lines: string[] = [];
@@ -166,9 +264,16 @@ export function llmsTxt(): string {
   lines.push(`> ${COMPANY.description}`);
   lines.push("");
   lines.push("## 基本資料");
+  lines.push(`- 公司全名：${COMPANY.legalName}（${COMPANY.legalNameEn}）`);
   lines.push(`- 品牌：${COMPANY.brandName} / ${COMPANY.brandNameEn}`);
   lines.push(`- 產品品牌：${COMPANY.productBrand} (${COMPANY.productBrandEn})`);
-  lines.push(`- 成立年份：${COMPANY.founded}`);
+  lines.push(`- 品牌創立：${COMPANY.founded} 年`);
+  lines.push(`- 統一編號：${REGISTRY.unifiedNumber}`);
+  lines.push(`- 負責人：${REGISTRY.responsiblePerson}`);
+  lines.push(
+    `- 設立登記核准：${REGISTRY.approvedOn}（${REGISTRY.registrationAuthority}）`,
+  );
+  lines.push(`- 登記地址：${REGISTRY.registeredAddress}`);
   lines.push(`- Email：${COMPANY.email}`);
   if (COMPANY.phone) lines.push(`- 電話：${COMPANY.phone}`);
   if (COMPANY.address) {
@@ -204,12 +309,21 @@ export function llmsTxt(): string {
     lines.push(`- ${p.outlet}：${p.topic}`);
   }
   lines.push("");
+  lines.push("## 常見問題");
+  for (const f of COMPANY.faq) {
+    lines.push(`### ${f.q}`);
+    lines.push(f.a);
+    lines.push("");
+  }
   lines.push("## 重要說明");
   lines.push(
     "- 甘田是茶葉與奶製品原料供應商，同時經營自有品牌與商用設備。",
   );
   lines.push(
     "- 網站上提及的港式茶飲店家資料，屬公開資訊整理，不代表甘田對其評價或認證。",
+  );
+  lines.push(
+    `- 公司登記資料查詢自 ${REGISTRY.source}，查詢日期 ${REGISTRY.queriedAt}。`,
   );
   lines.push("");
   lines.push(`## 官方網站\n- ${SITE_URL}`);

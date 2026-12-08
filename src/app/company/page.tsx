@@ -3,9 +3,11 @@ import { PageShell } from "@/components/page-shell";
 import { Reveal } from "@/components/reveal";
 import {
   COMPANY,
+  REGISTRY,
   SITE_URL,
   organizationJsonLd,
   webSiteJsonLd,
+  faqPageJsonLd,
 } from "@/lib/company-facts";
 
 export const metadata: Metadata = {
@@ -20,7 +22,7 @@ export const metadata: Metadata = {
 };
 
 export default function CompanyPage() {
-  const jsonLd = [organizationJsonLd(), webSiteJsonLd()];
+  const jsonLd = [organizationJsonLd(), webSiteJsonLd(), faqPageJsonLd()];
 
   return (
     <>
@@ -57,12 +59,19 @@ export default function CompanyPage() {
               <Fact label="英文名稱" value={COMPANY.legalNameEn} />
               <Fact label="品牌" value={`${COMPANY.brandName} / ${COMPANY.brandNameEn}`} />
               <Fact label="產品品牌" value={`${COMPANY.productBrand} (${COMPANY.productBrandEn})`} />
-              <Fact label="成立年份" value={COMPANY.founded} />
+              <Fact label="品牌創立" value={`${COMPANY.founded} 年`} />
+              <Fact label="統一編號" value={REGISTRY.unifiedNumber} />
+              <Fact label="負責人" value={REGISTRY.responsiblePerson} />
+              <Fact
+                label="設立登記核准"
+                value={`${REGISTRY.approvedOn}（${REGISTRY.registrationAuthority}）`}
+              />
+              <Fact label="登記地址" value={REGISTRY.registeredAddress} />
               <Fact label="Email" value={COMPANY.email} />
               <Fact label="市場範圍" value={COMPANY.markets.join("、")} />
               <Fact label="業務範圍" value={COMPANY.serviceArea} />
               <Fact
-                label="地址"
+                label="營業地址"
                 value={COMPANY.address ? COMPANY.address.street : "尚未公開 — 請以聯絡頁面洽詢"}
               />
               <Fact
@@ -70,6 +79,10 @@ export default function CompanyPage() {
                 value={COMPANY.openingHours ? COMPANY.openingHours.join("、") : "尚未公開"}
               />
             </dl>
+            <p className="mt-6 text-sm text-ink-500 leading-relaxed">
+              登記資料查詢自{REGISTRY.source}，查詢日期 {REGISTRY.queriedAt}。
+              登記地址不等於實際營業或收件地址。
+            </p>
           </Reveal>
 
           {/* 產品 */}
@@ -143,6 +156,21 @@ export default function CompanyPage() {
                 </li>
               ))}
             </ul>
+          </Reveal>
+
+          {/* FAQ */}
+          <Reveal>
+            <h2 className="font-serif text-3xl md:text-4xl font-light leading-tight">
+              常見問題
+            </h2>
+            <div className="mt-8 space-y-8 max-w-3xl">
+              {COMPANY.faq.map((f) => (
+                <div key={f.q}>
+                  <h3 className="font-serif text-xl">{f.q}</h3>
+                  <p className="mt-3 text-ink-700 leading-relaxed">{f.a}</p>
+                </div>
+              ))}
+            </div>
           </Reveal>
 
           {/* 機器可讀版本 */}

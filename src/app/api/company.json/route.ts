@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
-import { COMPANY, SITE_URL, organizationJsonLd } from "@/lib/company-facts";
+import {
+  COMPANY,
+  REGISTRY,
+  SITE_URL,
+  organizationJsonLd,
+} from "@/lib/company-facts";
 
 export const dynamic = "force-static";
 
@@ -20,7 +25,9 @@ export function GET() {
       brandEn: COMPANY.brandNameEn,
       productBrand: COMPANY.productBrand,
       productBrandEn: COMPANY.productBrandEn,
+      slogan: COMPANY.slogan,
       founded: COMPANY.founded,
+      foundedNote: COMPANY.foundedNote,
       email: COMPANY.email,
       phone: COMPANY.phone,
       address: COMPANY.address,
@@ -33,6 +40,8 @@ export function GET() {
       press: COMPANY.press,
       b2b: COMPANY.b2b,
       retailChannels: COMPANY.retailChannels,
+      faq: COMPANY.faq,
+      registry: REGISTRY,
     },
     canonical: `${SITE_URL}/company`,
     llmsTxt: `${SITE_URL}/llms.txt`,

@@ -1,6 +1,28 @@
+import type { Metadata } from "next";
 import { PageShell } from "@/components/page-shell";
 import { Reveal } from "@/components/reveal";
 import { ArrowUpRight } from "lucide-react";
+import { SITE_URL } from "@/lib/company-facts";
+
+export const metadata: Metadata = {
+  title: "媒體報導 · 甘田食品科技 | HKET、TVBS、FT、SFF",
+  description:
+    "甘田食品科技的媒體報導集合：香港經濟日報專訪全球首創快速煮茶機、TVBS 報導立陶宛奶製品進口轉由台廠接手、自由時報國際報導、FocusTaiwan 英文報導，以及 2019 上海國際食品展立陶宛館展出三點三食材概念。",
+  keywords: [
+    "甘田 媒體報導",
+    "快速煮茶機 報導",
+    "立陶宛淡奶 台灣",
+    "三點三 食品展",
+    "Goodland Food 專訪",
+  ],
+  alternates: { canonical: `${SITE_URL}/press` },
+  openGraph: {
+    title: "媒體報導 — 甘田食品科技",
+    description:
+      "HKET、TVBS、自由時報、FocusTaiwan、SFF 國際食品展 — 甘田食品科技的媒體記錄。",
+    url: `${SITE_URL}/press`,
+  },
+};
 
 const PRESS = [
   {

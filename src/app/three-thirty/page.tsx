@@ -1,7 +1,40 @@
 import Link from "next/link";
+import type { Metadata } from "next";
 import { Leaf, Drumstick, Coffee, ArrowUpRight } from "lucide-react";
 import { PageShell } from "@/components/page-shell";
 import { Reveal } from "@/components/reveal";
+import { SITE_URL } from "@/lib/company-facts";
+
+export const metadata: Metadata = {
+  title: "三點三 — 港式奶茶原料：斯里蘭卡拼配茶、立陶宛淡奶、即沖茶飲 | 甘田",
+  description:
+    "三點三港式奶茶原料系列：斯里蘭卡五種茶葉比例拼配茶（獨立茶包 8g，冷萃熱沖兩用）、立陶宛低溫蒸發淡奶、以及絲襪奶茶與凍檸茶即沖飲品。為港式茶餐廳、冰室與便利商店提供可穩定供應的港式茶飲原料。",
+  keywords: [
+    "三點三",
+    "三點三茶包",
+    "斯里蘭卡拼配茶",
+    "立陶宛淡奶",
+    "港式奶茶原料",
+    "絲襪奶茶",
+    "凍檸茶",
+    "即沖茶飲",
+  ],
+  alternates: { canonical: `${SITE_URL}/three-thirty` },
+  openGraph: {
+    title: "三點三 — 港式奶茶原料系列",
+    description:
+      "斯里蘭卡拼配茶、立陶宛淡奶、即沖茶飲。港式茶飲文化的材料基底。",
+    url: `${SITE_URL}/three-thirty`,
+    images: [
+      {
+        url: "/products/milk-tea-300ml.jpg",
+        width: 1200,
+        height: 630,
+        alt: "三點三港式奶茶原料 — 拼配茶、立陶宛淡奶與即沖茶飲",
+      },
+    ],
+  },
+};
 
 const PRODUCTS = [
   {

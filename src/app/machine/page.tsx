@@ -1,7 +1,38 @@
 import Link from "next/link";
+import type { Metadata } from "next";
 import { Clock, Layers, ArrowUpRight, Coffee, Check, Play } from "lucide-react";
 import { PageShell } from "@/components/page-shell";
 import { Reveal } from "@/components/reveal";
+import { SITE_URL } from "@/lib/company-facts";
+
+export const metadata: Metadata = {
+  title: "快速煮茶機 · 港式奶茶商用沖煮設備 | 甘田 Goodland-food",
+  description:
+    "全球首創「上煮下保溫」一體式快速煮茶機：8 分鐘煮好一壺、一次可出兩壼、高腳出茶免傾倒。食品級不鏽鋼茶膽易拆洗，支援即沖茶包、拼配散茶與茶磚。為港式茶餐廳與連鎖門市設計的標準化沖煮設備。",
+  keywords: [
+    "快速煮茶機",
+    "港式奶茶機",
+    "奶茶沖煮機",
+    "商用煮茶機",
+    "港式茶餐廳設備",
+    "三點三煮茶機",
+  ],
+  alternates: { canonical: `${SITE_URL}/machine` },
+  openGraph: {
+    title: "快速煮茶機 — 全球首創上煮下保溫一體式結構",
+    description:
+      "8 分鐘煮好一壺、一次兩壼、高腳免傾倒。食品級不鏽鋼茶膽，支援茶包、散茶、茶磚。",
+    url: `${SITE_URL}/machine`,
+    images: [
+      {
+        url: "/products/tea-machine-1.jpg",
+        width: 1200,
+        height: 630,
+        alt: "甘田快速煮茶機 — 上煮下保溫一體式港式奶茶沖煮設備",
+      },
+    ],
+  },
+};
 
 const SPECS = [
   { k: "煮茶時間", v: "8 分鐘", icon: Clock },
