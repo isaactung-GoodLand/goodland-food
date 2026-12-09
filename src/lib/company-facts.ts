@@ -69,31 +69,29 @@ export const COMPANY = {
     "甘田食品科技是一家專注港式茶飲文化的食品科技公司。從進口斯里蘭卡茶葉與立陶宛奶製品起家，發展自有品牌「三點三」拼配茶、立陶宛淡奶，以及全球首創的快速煮茶機。",
   email: "hello@goodland-food.com",
   /**
-   * 營業地址與電話（2026-12-09 補上）
+   * 營業地址與電話（2026-12-09 user 拍板：地址用慈雲路）
    *
-   * 來源雙重驗證：
-   *   1. Google Sites 舊站 /聯絡甘田 頁：「Lane 588, Guangming 1st Rd, Zhubei City, Hsinchu County, Taiwan 302」
-   *      + 電話 +886-933-885114
-   *   2. Google Maps 商家檔「三點三港式茶飲(網上訂購)」：
-   *      「302新竹縣竹北市北崙里光明一路588巷1號」、電話 0933 885 114
-   *   兩者一致 → 採 Maps 的中文格式為準。
+   * 曾一度誤填成 Maps 上的「光明一路588巷1號」——那是「三點三港式茶飲(網上訂購)」
+   * 零售門市的地址，user 確認公司地址要用慈雲路。已改回。
    *
-   * 注意：這是「營業／收件地址」，跟 REGISTRY.registeredAddress
-   * （新竹市東區埔頂里慈雲路118號7樓之9，公司登記地址）是兩個不同地址，勿混用。
+   * 現在的地址 = REGISTRY.registeredAddress（公司登記地址，也是營業／收件地址）。
+   * 光明一路的零售門市地址不寫進公司資料，避免混淆。
+   *
+   * 電話 0933-885-114：舊站 /聯絡甘田 頁與 Maps 商家檔一致，保留。
    */
   phone: "0933-885-114",
   address: {
-    street: "新竹縣竹北市北崙里光明一路588巷1號",
-    addressLocality: "竹北市",
+    street: "新竹市東區埔頂里慈雲路118號7樓之9",
+    addressLocality: "新竹市",
     addressRegion: "新竹縣",
-    postalCode: "302",
+    postalCode: "300",
     addressCountry: "TW",
   },
   /**
-   * 營業時間：Google Maps 顯示「營業中 · 打烊時間 21:00」。
-   * 只確認到打烊時間，其他時段未逐一核實 → 只寫可確認的部分。
+   * 營業時間：09:00–18:00（2026-12-09 user 提供）。
+   * 星期未指定 → 不臆測，只寫時間。
    */
-  openingHours: ["週一至週日 09:00–21:00"],
+  openingHours: ["09:00–18:00"],
   markets: ["台灣 Taiwan", "香港 Hong Kong"],
   serviceArea: "華語市場、東亞、東南亞",
   social: {
@@ -220,6 +218,17 @@ export function organizationJsonLd() {
               : {}),
             addressCountry: COMPANY.address.addressCountry,
           },
+        }
+      : {}),
+    // 2026-12-09：Google 商家檔要顯示營業時間，需要 openingHoursSpecification。
+    // 沒有這個欄位，時間雖在頁面文字裡，但結構化資料不會呈現。
+    ...(COMPANY.openingHours?.length
+      ? {
+          openingHoursSpecification: COMPANY.openingHours.map((h) => ({
+            "@type": "OpeningHoursSpecification",
+            opens: h.split("–")[0]?.trim() ?? "",
+            closes: h.split("–")[1]?.trim() ?? "",
+          })),
         }
       : {}),
     location: {
@@ -361,16 +370,10 @@ export function llmsTxt(): string {
   lines.push(
     `- 設立登記核准：${REGISTRY.approvedOn}（${REGISTRY.registrationAuthority}）`,
   );
-  lines.push(`- 登記地址：${REGISTRY.registeredAddress}`);
+  // 2026-12-09：營業地址與登記地址已確認相同（user 拍板用慈雲路）→ 不重複列兩次
+  lines.push(`- 營業／登記地址：${REGISTRY.registeredAddress}`);
   lines.push(`- Email：${COMPANY.email}`);
   if (COMPANY.phone) lines.push(`- 電話：${COMPANY.phone}`);
-  if (COMPANY.address) {
-    lines.push(
-      `- 地址：${COMPANY.address.street}, ${COMPANY.address.addressLocality} ${COMPANY.address.addressRegion} ${COMPANY.address.postalCode ?? ""}`.trim(),
-    );
-  } else {
-    lines.push("- 地址：公司尚未公開（請以聯絡頁面洽詢）");
-  }
   if (COMPANY.openingHours) {
     lines.push(`- 營業時間：${COMPANY.openingHours.join("、")}`);
   }

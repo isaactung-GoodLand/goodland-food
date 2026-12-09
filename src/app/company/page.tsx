@@ -64,8 +64,12 @@ export default function CompanyPage() {
               <Fact label="市場範圍" value={COMPANY.markets.join("、")} />
               <Fact label="業務範圍" value={COMPANY.serviceArea} />
               <Fact
-                label="營業地址"
-                value={COMPANY.address ? COMPANY.address.street : "尚未公開 — 請以聯絡頁面洽詢"}
+                label="營業／收件地址"
+                value={
+                  COMPANY.address
+                    ? `${COMPANY.address.street}（${COMPANY.address.addressLocality}${COMPANY.address.addressRegion} ${COMPANY.address.postalCode ?? ""}）`
+                    : "尚未公開 — 請以聯絡頁面洽詢"
+                }
               />
               <Fact
                 label="營業時間"
@@ -74,7 +78,7 @@ export default function CompanyPage() {
             </dl>
             <p className="mt-6 text-sm text-ink-500 leading-relaxed">
               登記資料查詢自{REGISTRY.source}，查詢日期 {REGISTRY.queriedAt}。
-              登記地址不等於實際營業或收件地址。
+              本公司的營業／收件地址與公司登記地址相同。
             </p>
           </Reveal>
 

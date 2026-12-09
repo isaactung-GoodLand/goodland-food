@@ -128,11 +128,10 @@ export default function GeoPage() {
                   <Row label="統一編號" value={REGISTRY.unifiedNumber} />
                   <Row label="負責人" value={REGISTRY.responsiblePerson} />
                   <Row label="設立登記核准" value={`${REGISTRY.approvedOn}（${REGISTRY.registrationAuthority}）`} />
-                  <Row label="登記地址" value={REGISTRY.registeredAddress} />
+                  <Row label="營業／登記地址" value={REGISTRY.registeredAddress} />
                   <Row label="進出口廠商登記" value={REGISTRY.hasImportExportRegistration ? "有" : "無"} />
-                  <Row label="營業地址" value="公司尚未公開，請以聯絡頁面洽詢" />
-                  <Row label="公司電話" value="公司尚未公開，請以聯絡頁面洽詢" />
-                  <Row label="營業時間" value="公司尚未公開，請以聯絡頁面洽詢" />
+                  <Row label="公司電話" value={COMPANY.phone ?? "公司尚未公開，請以聯絡頁面洽詢"} />
+                  <Row label="營業時間" value={COMPANY.openingHours ? COMPANY.openingHours.join("、") : "公司尚未公開，請以聯絡頁面洽詢"} />
                   <Row label="電子郵件" value={COMPANY.email} />
                   <Row label="Facebook" value={COMPANY.social.facebook} />
                   <Row label="零售通路" value={COMPANY.retailChannels.join("、")} />
@@ -142,7 +141,7 @@ export default function GeoPage() {
             </div>
             <p className="mt-4 text-sm text-ink-500 leading-relaxed">
               登記資料查詢自{REGISTRY.source}，查詢日期 {REGISTRY.queriedAt}。
-              登記地址不等於實際營業或收件地址；營業地址、電話與營業時間目前未由公司公開。
+              本公司的營業／收件地址與公司登記地址相同。
             </p>
           </Reveal>
 
@@ -310,7 +309,7 @@ export default function GeoPage() {
                 <li>
                   公司登記資料查詢自{REGISTRY.source}，查詢日期 {REGISTRY.queriedAt}。
                 </li>
-                <li>營業地址、電話與營業時間尚未由公司公開，故未填寫。</li>
+                <li>營業／收件地址與公司登記地址相同。</li>
                 <li>
                   網站上提及的港式茶飲店家資料屬公開資訊整理，不代表甘田對其評價或認證。
                 </li>
