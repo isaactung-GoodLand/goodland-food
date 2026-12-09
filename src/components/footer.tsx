@@ -71,7 +71,7 @@ export function Footer() {
               <button onClick={() => window.open('https://www.youtube.com/@KnowOrUnknow', '_blank', 'width=800,height=600,left=100,top=100')} aria-label="YouTube" className="text-cream-100/60 hover:text-forest-300 transition-colors">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M23.498 6.186a3.016 3.016 0 00-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 00.502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 002.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 002.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/></svg>
               </button>
-              <button onClick={() => window.open('https://maps.app.goo.gl/7Vyv9WidxxSYz1Ta8', '_blank', 'width=600,height=700,left=100,top=100')} aria-label="Google Maps" className="text-cream-100/60 hover:text-forest-300 transition-colors">
+              <button onClick={() => window.open('https://www.google.com/maps/search/?api=1&query=24.7913373,121.0122676', '_blank', 'width=600,height=700,left=100,top=100')} aria-label="Google Maps" className="text-cream-100/60 hover:text-forest-300 transition-colors">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C7.802 0 4.4 3.402 4.4 7.6c0 5.715 7.6 14.4 7.6 14.4s7.6-8.685 7.6-14.4C19.6 3.402 16.198 0 12 0zm0 10.4a2.8 2.8 0 110-5.6 2.8 2.8 0 010 5.6z"/></svg>
               </button>
             </div>

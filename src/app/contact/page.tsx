@@ -1,10 +1,10 @@
 import type { Metadata } from "next";
-import { Mail, MapPin, Building2 } from "lucide-react";
+import { Mail, MapPin, Building2, Globe } from "lucide-react";
 import { PageShell } from "@/components/page-shell";
 import { Reveal } from "@/components/reveal";
 import { JsonLd } from "@/components/json-ld";
 import { ContactForm } from "@/components/contact-form";
-import { SITE_URL, webPageJsonLd } from "@/lib/company-facts";
+import { COMPANY, SITE_URL, webPageJsonLd } from "@/lib/company-facts";
 
 /**
  * /contact — 聯絡合作
@@ -98,6 +98,37 @@ export default function ContactPage() {
                 <div className="flex items-start gap-4">
                   <div className="w-10 h-10 rounded-xl bg-forest-50 flex items-center justify-center text-forest-700 shrink-0">
                     <MapPin size={18} />
+                  </div>
+                  <div>
+                    <div className="text-xs uppercase tracking-[0.25em] text-ink-500">
+                      Address
+                    </div>
+                    <div className="mt-1 font-serif text-xl">
+                      {COMPANY.address
+                        ? COMPANY.address.street
+                        : "請以 Email 洽詢"}
+                    </div>
+                    {COMPANY.phone && (
+                      <div className="text-sm text-ink-500 mt-1">
+                        <a
+                          href={`tel:${COMPANY.phone.replace(/-/g, "")}`}
+                          className="hover:text-forest-700 transition-colors"
+                        >
+                          {COMPANY.phone}
+                        </a>
+                        {COMPANY.openingHours && (
+                          <span>（營業時間 {COMPANY.openingHours.join("、")}）</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </Reveal>
+
+              <Reveal delay={0.15}>
+                <div className="flex items-start gap-4">
+                  <div className="w-10 h-10 rounded-xl bg-forest-50 flex items-center justify-center text-forest-700 shrink-0">
+                    <Globe size={18} />
                   </div>
                   <div>
                     <div className="text-xs uppercase tracking-[0.25em] text-ink-500">
