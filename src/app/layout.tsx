@@ -11,9 +11,11 @@ export const metadata: Metadata = {
     "甘田食品科技 — 專注港式奶茶文化。從三點三拼配茶、立陶宛淡奶,到全球首創快速煮茶機,讓好茶更簡單。",
   keywords: ["甘田", "Goodland", "港式奶茶", "三點三", "煮茶機", "快速煮茶"],
   alternates: {
-    // 2026-12-09 修正：原本 canonical: "/" → 產生 "https://goodland-food.vercel.app"
-    // （沒有尾斜線），跟 sitemap.xml 的 <loc> 不一致 → 改成明確完整網址
-    canonical: SITE_URL + "/",
+    // 2026-12-09 修正：原本 canonical: "/" 會產生無尾斜線、與 sitemap.xml 的
+    // <loc> 不一致；而改成 SITE_URL + "/" 又是尾斜線版本 ——
+    // 但本站 trailingSlash 預設 false，實際回應的是無尾斜線。
+    // → 統一成無尾斜線，跟 sitemap.xml 與實際 URL 都一致。
+    canonical: SITE_URL,
     types: {
       "application/llms+json": "/api/company.json",
     },

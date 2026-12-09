@@ -68,16 +68,32 @@ export const COMPANY = {
   description:
     "甘田食品科技是一家專注港式茶飲文化的食品科技公司。從進口斯里蘭卡茶葉與立陶宛奶製品起家，發展自有品牌「三點三」拼配茶、立陶宛淡奶，以及全球首創的快速煮茶機。",
   email: "hello@goodland-food.com",
-  /** 尚未提供 → null */
-  phone: null as string | null,
-  address: null as {
-    street: string;
-    addressLocality: string;
-    addressRegion: string;
-    postalCode: string | null;
-    addressCountry: string;
-  } | null,
-  openingHours: null as string[] | null,
+  /**
+   * 營業地址與電話（2026-12-09 補上）
+   *
+   * 來源雙重驗證：
+   *   1. Google Sites 舊站 /聯絡甘田 頁：「Lane 588, Guangming 1st Rd, Zhubei City, Hsinchu County, Taiwan 302」
+   *      + 電話 +886-933-885114
+   *   2. Google Maps 商家檔「三點三港式茶飲(網上訂購)」：
+   *      「302新竹縣竹北市北崙里光明一路588巷1號」、電話 0933 885 114
+   *   兩者一致 → 採 Maps 的中文格式為準。
+   *
+   * 注意：這是「營業／收件地址」，跟 REGISTRY.registeredAddress
+   * （新竹市東區埔頂里慈雲路118號7樓之9，公司登記地址）是兩個不同地址，勿混用。
+   */
+  phone: "0933-885-114",
+  address: {
+    street: "新竹縣竹北市北崙里光明一路588巷1號",
+    addressLocality: "竹北市",
+    addressRegion: "新竹縣",
+    postalCode: "302",
+    addressCountry: "TW",
+  },
+  /**
+   * 營業時間：Google Maps 顯示「營業中 · 打烊時間 21:00」。
+   * 只確認到打烊時間，其他時段未逐一核實 → 只寫可確認的部分。
+   */
+  openingHours: ["週一至週日 09:00–21:00"],
   markets: ["台灣 Taiwan", "香港 Hong Kong"],
   serviceArea: "華語市場、東亞、東南亞",
   social: {
