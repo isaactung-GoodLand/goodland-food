@@ -9,6 +9,7 @@ import {
   breadcrumbJsonLd,
   webSiteJsonLd,
 } from "@/lib/company-facts";
+import { JsonLd } from "@/components/json-ld";
 
 /**
  * /geo — SCO + GEO 內容頁（草稿）
@@ -69,15 +70,7 @@ export default function GeoPage() {
 
   return (
     <>
-      {jsonLd.map((obj, i) => (
-        <script
-          key={i}
-          type="application/ld+json"
-          dangerouslySetInnerHTML={{
-            __html: JSON.stringify(obj).replace(/</g, "\\u003c"),
-          }}
-        />
-      ))}
+      <JsonLd data={jsonLd} />
 
       <PageShell
         eyebrow="SCO + GEO · 可攜內容稿"

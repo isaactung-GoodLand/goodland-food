@@ -9,6 +9,7 @@ import {
   webSiteJsonLd,
   faqPageJsonLd,
 } from "@/lib/company-facts";
+import { JsonLd } from "@/components/json-ld";
 
 export const metadata: Metadata = {
   title: "公司資料 · 甘田食品科技",
@@ -26,15 +27,7 @@ export default function CompanyPage() {
 
   return (
     <>
-      {jsonLd.map((obj, i) => (
-        <script
-          key={i}
-          type="application/ld+json"
-          dangerouslySetInnerHTML={{
-            __html: JSON.stringify(obj).replace(/</g, "\\u003c"),
-          }}
-        />
-      ))}
+      <JsonLd data={jsonLd} />
 
       <PageShell
         eyebrow="Company · 公司資料"

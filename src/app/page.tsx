@@ -3,7 +3,16 @@ import { ArrowUpRight, Sparkles, Leaf, Coffee, Newspaper, Quote } from "lucide-r
 import { Reveal } from "@/components/reveal";
 import { KettleCarousel } from "@/components/hero/kettle-carousel";
 import { BannerVideo } from "@/components/hero/banner-video";
+import { JsonLd } from "@/components/json-ld";
 import { getProductRepo } from "@/lib/db/products";
+import {
+  COMPANY,
+  SITE_URL,
+  SITE_URL_SITES,
+  organizationJsonLd,
+  webSiteJsonLd,
+  faqPageJsonLd,
+} from "@/lib/company-facts";
 import type { Product } from "@/lib/adapters/types";
 
 export const revalidate = 60;
@@ -36,8 +45,15 @@ export default async function Home() {
   const repo = getProductRepo();
   const allProducts = await repo.listAll();
   const featuredProducts = allProducts.slice(0, 3);
+
+  // 首頁 JSON-LD：Organization + WebSite + FAQPage
+  // 2026-12-09 補 — 首頁是 AI crawler 最常抓的頁面，之前完全沒有 schema
+  const jsonLd = [organizationJsonLd(), webSiteJsonLd(), faqPageJsonLd()];
+
   return (
     <>
+      <JsonLd data={jsonLd} />
+
       {/* ───────────────────────── HERO ───────────────────────── */}
       <section className="relative pt-12 pb-24 grain overflow-hidden">
         {/* Banner Video — 在輪播圖上方 */}

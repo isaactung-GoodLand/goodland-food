@@ -1,5 +1,22 @@
+import type { Metadata } from "next";
 import { PageShell } from "@/components/page-shell";
 import { Reveal } from "@/components/reveal";
+import { JsonLd } from "@/components/json-ld";
+import { SITE_URL, webPageJsonLd } from "@/lib/company-facts";
+
+export const metadata: Metadata = {
+  title: "關於甘田 — 做文化的食品科技公司",
+  description:
+    "甘田食品科技不只是賣茶和機器：我們想把港式茶飲文化的『對』，讓更多人喝得到、學得到、開得出來。品牌沿革、研發理念與團隊背景。",
+  alternates: { canonical: `${SITE_URL}/about` },
+  openGraph: {
+    title: "關於甘田 — 做文化的食品科技公司",
+    description:
+      "甘田食品科技不只是賣茶和機器：我們想把港式茶飲文化的『對』，讓更多人喝得到、學得到、開得出來。",
+    url: `${SITE_URL}/about`,
+  },
+};
+
 
 const TIMELINE = [
   { year: "2017", text: "甘田食品科技成立,從茶葉代理與配方研發開始。", photo: "中壢辦公室 · 茶葉倉儲區" },
@@ -12,6 +29,19 @@ const TIMELINE = [
 export default function AboutPage() {
   return (
     <>
+
+
+      <JsonLd data={[webPageJsonLd({
+      name: "關於甘田 — 做文化的食品科技公司",
+      description:
+        "甘田食品科技不只是賣茶和機器：我們想把港式茶飲文化的『對』，讓更多人喝得到、學得到、開得出來。品牌沿革、研發理念與團隊背景。",
+      path: "/about",
+      type: "AboutPage",
+      breadcrumb: [
+        { name: "首頁", path: "/" },
+        { name: "關於甘田", path: "/about" },
+      ],
+    })]} />
       <PageShell
         eyebrow="About · 關於甘田"
         title={

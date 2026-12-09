@@ -3,7 +3,8 @@ import type { Metadata } from "next";
 import { Leaf, Drumstick, Coffee, ArrowUpRight } from "lucide-react";
 import { PageShell } from "@/components/page-shell";
 import { Reveal } from "@/components/reveal";
-import { SITE_URL } from "@/lib/company-facts";
+import { SITE_URL, webPageJsonLd, productJsonLd } from "@/lib/company-facts";
+import { JsonLd } from "@/components/json-ld";
 
 export const metadata: Metadata = {
   title: "三點三 — 港式奶茶原料：斯里蘭卡拼配茶、立陶宛淡奶、即沖茶飲 | 甘田",
@@ -66,6 +67,25 @@ const PRODUCTS = [
 export default function ThreeThirtyPage() {
   return (
     <>
+
+
+      <JsonLd data={[webPageJsonLd({
+      name: "三點三 — 港式奶茶原料系列（拼配茶・淡奶・即沖茶飲）",
+      description:
+        "三點三港式奶茶原料系列：斯里蘭卡五種茶葉比例拼配茶（獨立茶包 8g，冷萃熱沖兩用）、立陶宛低溫蒸發淡奶、絲襪奶茶與凍檸茶即沖飲品。為港式茶餐廳、冰室與連鎖門市提供可穩定供應的港式茶飲原料。",
+      path: "/three-thirty",
+      type: "CollectionPage",
+      breadcrumb: [
+        { name: "首頁", path: "/" },
+        { name: "三點三", path: "/three-thirty" },
+      ],
+    }), productJsonLd({
+      name: "三點三港式奶茶拼配茶",
+      description:
+        "斯里蘭卡五種茶葉調配的港式奶茶專用散茶，獨立茶包每包 8g，冷萃與熱沖皆可，穩定批次供應港式茶餐廳與連鎖門市。",
+      category: "港式奶茶原料・拼配茶",
+      path: "/three-thirty",
+    })]} />
       <PageShell
         eyebrow="Product · Ingredients 02"
         title={

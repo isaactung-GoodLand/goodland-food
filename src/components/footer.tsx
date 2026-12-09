@@ -1,13 +1,14 @@
 "use client";
 
 import Link from "next/link";
+import { SITE_URL_SITES } from "@/lib/company-facts";
 
 export function Footer() {
   return (
     <footer className="bg-ink-900 text-cream-100 mt-32 relative grain overflow-hidden">
       <div className="container-x py-20">
         <div className="grid md:grid-cols-12 gap-12">
-          <div className="md:col-span-5">
+          <div className="md:col-span-4">
             <div className="font-serif text-3xl tracking-tight text-cream-50">
               甘田 <span className="text-forest-300">.</span>
             </div>
@@ -20,7 +21,7 @@ export function Footer() {
             </div>
           </div>
 
-          <div className="md:col-span-3">
+          <div className="md:col-span-2">
             <h4 className="text-xs uppercase tracking-[0.25em] text-cream-100/50 mb-5">
               Products
             </h4>
@@ -74,6 +75,50 @@ export function Footer() {
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C7.802 0 4.4 3.402 4.4 7.6c0 5.715 7.6 14.4 7.6 14.4s7.6-8.685 7.6-14.4C19.6 3.402 16.198 0 12 0zm0 10.4a2.8 2.8 0 110-5.6 2.8 2.8 0 010 5.6z"/></svg>
               </button>
             </div>
+          </div>
+
+          {/* 給 AI 與機器 — 2026-12-09 補
+              機器可讀層原本是「孤島」：全站沒有任何連結指向它們，
+              AI crawler 只能靠 robots.txt 的 Sitemap 才有機會發現。
+              放在 footer 每頁都看得到 → 每個頁面都傳遞 discoverability。 */}
+          <div className="md:col-span-2">
+            <h4 className="text-xs uppercase tracking-[0.25em] text-cream-100/50 mb-5">
+              For AI &amp; Machines
+            </h4>
+            <ul className="space-y-3 text-sm">
+              <li>
+                <Link href="/company" className="hover:text-forest-300 transition-colors">
+                  公司資料（結構化）
+                </Link>
+              </li>
+              <li>
+                <a href="/llms.txt" className="hover:text-forest-300 transition-colors">
+                  llms.txt
+                </a>
+              </li>
+              <li>
+                <a href="/api/company.json" className="hover:text-forest-300 transition-colors">
+                  company.json
+                </a>
+              </li>
+              <li>
+                <a href="/sitemap.xml" className="hover:text-forest-300 transition-colors">
+                  sitemap.xml
+                </a>
+              </li>
+            </ul>
+            <p className="mt-4 text-xs leading-relaxed text-cream-100/50">
+              品牌官網
+              <br />
+              <a
+                href={SITE_URL_SITES}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:text-forest-300 transition-colors underline underline-offset-4"
+              >
+                www.goodland-food.com
+              </a>
+            </p>
           </div>
         </div>
 

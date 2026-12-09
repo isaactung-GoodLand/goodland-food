@@ -2,7 +2,8 @@ import type { Metadata } from "next";
 import { PageShell } from "@/components/page-shell";
 import { Reveal } from "@/components/reveal";
 import { ArrowUpRight } from "lucide-react";
-import { SITE_URL } from "@/lib/company-facts";
+import { SITE_URL, webPageJsonLd } from "@/lib/company-facts";
+import { JsonLd } from "@/components/json-ld";
 
 export const metadata: Metadata = {
   title: "媒體報導 · 甘田食品科技 | HKET、TVBS、FT、SFF",
@@ -80,6 +81,19 @@ const PRESS = [
 export default function PressPage() {
   return (
     <>
+
+
+      <JsonLd data={[webPageJsonLd({
+      name: "媒體報導 — 甘田食品科技（HKET、TVBS、自由時報、Focus Taiwan）",
+      description:
+        "甘田食品科技的媒體報導集合：香港經濟日報專訪全球首創快速煮茶機、TVBS 報導立陶宛奶製品進口轉由台廠接手、自由時報國際報導、FocusTaiwan 英文報導，以及 2019 上海國際食品展。",
+      path: "/press",
+      type: "CollectionPage",
+      breadcrumb: [
+        { name: "首頁", path: "/" },
+        { name: "媒體報導", path: "/press" },
+      ],
+    })]} />
       <PageShell
         eyebrow="Media · 媒體報導"
         title={

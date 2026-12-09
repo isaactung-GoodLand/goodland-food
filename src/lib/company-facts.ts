@@ -10,7 +10,25 @@
  * - 評分等第三方資料必須標明來源，不可寫成公司自己的評價。
  */
 
-export const SITE_URL = "https://goodland-food.vercel.app";
+/**
+ * 兩個站並存（C 方案，2026-12-09 user 拍板）
+ *
+ * - SITE_URL_SITES：品牌官網 = Google Sites（www.goodland-food.com）
+ *   → 門面 / 視覺 / 影片 / 社群入口。使用者自行貼內容。
+ * - SITE_URL_APP：應用站 = Next.js on Vercel（goodland-food.vercel.app）
+ *   → 機器可讀層 / schema / 深度內容 / 資料層。
+ *
+ * 兩站 canonical 各自指向自己 → 互不搶排名。
+ * 但 sitemap / robots 只放應用站（Google Sites 無法自訂這些檔案）。
+ */
+export const SITE_URL_SITES = "https://www.goodland-food.com";
+export const SITE_URL_APP = "https://goodland-food.vercel.app";
+
+/**
+ * 應用站（Next.js）的 canonical base。
+ * 所有 JSON-LD @id、sitemap、robots 的 Sitemap 都用這個。
+ */
+export const SITE_URL = SITE_URL_APP;
 
 /**
  * 經濟部公司登記（公開資料，查詢自台灣工商服務資訊網 twbi.com.tw/company/335776）
@@ -257,6 +275,60 @@ export function breadcrumbJsonLd(trail: { name: string; path: string }[]) {
 }
 
 /** llms.txt 內容（純文字，給 AI 讀） */
+/**
+ * 通用頁面 schema（WebPage + BreadcrumbList）
+ *
+ * 2026-12-09 補：之前只有 /company 和 /geo 有 JSON-LD，
+ * /about /products /three-thirty /machine /press /contact 全都沒有。
+ * AI crawler 抓不到這些頁的結構 → 補這個 helper 讓各頁掛上。
+ */
+export function webPageJsonLd(opts: {
+  name: string;
+  description: string;
+  path: string;
+  breadcrumb: { name: string; path: string }[];
+  type?: "WebPage" | "CollectionPage" | "ItemPage" | "AboutPage" | "ContactPage";
+}) {
+  return {
+    "@context": "https://schema.org",
+    "@type": opts.type ?? "WebPage",
+    "@id": `${SITE_URL}${opts.path}#webpage`,
+    url: `${SITE_URL}${opts.path}`,
+    name: opts.name,
+    description: opts.description,
+    inLanguage: "zh-Hant",
+    isPartOf: { "@id": `${SITE_URL}/#website` },
+    about: { "@id": `${SITE_URL}/#organization` },
+    breadcrumb: breadcrumbJsonLd(opts.breadcrumb),
+  };
+}
+
+/**
+ * 產品 schema（Product + Offer + Brand + AggregateRating 不給）
+ *
+ * ⚠️ 沒有真實評分資料 → 絕不生成 AggregateRating。
+ */
+export function productJsonLd(opts: {
+  name: string;
+  description: string;
+  category: string;
+  path?: string;
+  brandName?: string;
+}) {
+  const brandName = opts.brandName ?? COMPANY.productBrand;
+  return {
+    "@context": "https://schema.org",
+    "@type": "Product",
+    "@id": opts.path ? `${SITE_URL}${opts.path}#product` : undefined,
+    name: opts.name,
+    description: opts.description,
+    category: opts.category,
+    ...(opts.path ? { url: `${SITE_URL}${opts.path}` } : {}),
+    brand: { "@type": "Brand", name: brandName },
+    manufacturer: { "@id": `${SITE_URL}/#organization` },
+  };
+}
+
 export function llmsTxt(): string {
   const lines: string[] = [];
   lines.push(`# ${COMPANY.legalName} (${COMPANY.legalNameEn})`);
@@ -327,6 +399,13 @@ export function llmsTxt(): string {
   );
   lines.push("");
   lines.push(`## 官方網站\n- ${SITE_URL}`);
-  lines.push(`- 品牌官網：https://www.goodland-food.com`);
+  lines.push(`- 品牌官網：${SITE_URL_SITES}`);
+  lines.push("");
+  lines.push("## 機器可讀版本（Machine-readable）");
+  lines.push(`- 結構化公司資料頁：${SITE_URL}/company`);
+  lines.push(`- JSON：${SITE_URL}/api/company.json`);
+  lines.push(`- 純文字版（本檔）：${SITE_URL}/llms.txt`);
+  lines.push(`- Sitemap：${SITE_URL}/sitemap.xml`);
+  lines.push(`- 內容稿頁（noindex，供人工引用）：${SITE_URL}/geo`);
   return lines.join("\n");
 }

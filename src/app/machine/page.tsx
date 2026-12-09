@@ -3,7 +3,8 @@ import type { Metadata } from "next";
 import { Clock, Layers, ArrowUpRight, Coffee, Check, Play } from "lucide-react";
 import { PageShell } from "@/components/page-shell";
 import { Reveal } from "@/components/reveal";
-import { SITE_URL } from "@/lib/company-facts";
+import { SITE_URL, webPageJsonLd, productJsonLd } from "@/lib/company-facts";
+import { JsonLd } from "@/components/json-ld";
 
 export const metadata: Metadata = {
   title: "快速煮茶機 · 港式奶茶商用沖煮設備 | 甘田 Goodland-food",
@@ -68,6 +69,25 @@ const VIDEOS = [
 export default function MachinePage() {
   return (
     <>
+
+
+      <JsonLd data={[webPageJsonLd({
+      name: "快速煮茶機 — 全球首創上煮下保溫一體式港式奶茶沖煮設備",
+      description:
+        "全球首創「上煮下保溫」一體式快速煮茶機：8 分鐘煮好一壺、一次可出兩壼、高腳出茶免傾倒。食品級不鏽鋼茶膽易拆洗，支援即沖茶包、拼配散茶與茶磚。為港式茶餐廳與連鎖門市設計的標準化沖煮設備。",
+      path: "/machine",
+      type: "ItemPage",
+      breadcrumb: [
+        { name: "首頁", path: "/" },
+        { name: "快速煮茶機", path: "/machine" },
+      ],
+    }), productJsonLd({
+      name: "快速煮茶機",
+      description:
+        "上煮下保溫一體式結構，8 分鐘完成一壼港式奶茶、一次可出兩壼，高腳出茶設計免傾倒，食品級不鏽鋼茶膽易拆洗，支援即沖茶包、拼配散茶與茶磚。",
+      category: "商用沖煮設備・港式奶茶機",
+      path: "/machine",
+    })]} />
       <PageShell
         eyebrow="Product · Hardware 01"
         title={

@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import { getProductRepo } from "@/lib/db/products";
+import { SITE_URL, webPageJsonLd } from "@/lib/company-facts";
+import { JsonLd } from "@/components/json-ld";
 import { Reveal } from "@/components/reveal";
 import { PageShell } from "@/components/page-shell";
 import { ArrowUpRight, Sparkles, Package, ShoppingBag } from "lucide-react";
@@ -9,6 +11,12 @@ export const metadata: Metadata = {
   title: "商品總覽 — 甘田 Goodland-food",
   description:
     "三點三拼配茶、立陶宛港式淡奶、商用快速煮茶機 — 道地港式奶茶材料一次購足。",
+  alternates: { canonical: `${SITE_URL}/products` },
+  openGraph: {
+    title: "商品總覽 — 甘田 Goodland-food",
+    description: "三點三拼配茶、立陶宛港式淡奶、商用快速煮茶機 — 道地港式奶茶材料一次購足。",
+    url: `${SITE_URL}/products`,
+  },
 };
 
 // 每 60 秒重驗證,讓 cron 同步的商品能快速出現
@@ -75,6 +83,21 @@ export default async function ProductsPage() {
 
   return (
     <>
+      <JsonLd
+        data={[
+          webPageJsonLd({
+            name: "商品總覽 — 甘田 Goodland-food",
+            description:
+              "三點三拼配茶、立陶宛港式淡奶、商用快速煮茶機 — 道地港式奶茶材料一次購足。",
+            path: "/products",
+            type: "CollectionPage",
+            breadcrumb: [
+              { name: "首頁", path: "/" },
+              { name: "商品總覽", path: "/products" },
+            ],
+          }),
+        ]}
+      />
       <PageShell
         eyebrow="商品總覽 · Catalog"
         title={
