@@ -84,8 +84,10 @@ export interface InboxMessage {
   kind: InboxKind;
   /** post_comment: 貼文 id；messenger_dm: 對話 id */
   thread_id: string;
-  /** 來源端 id：留言 id 或 PSID */
+  /** 這一則訊息的唯一 id（留言 id 或 Messenger 訊息 id） */
   source_id: string;
+  /** 回覆時要用的目標 id：留言 id 或 PSID */
+  reply_target: string | null;
   author_id: string | null;
   author_name: string | null;
   body: string;
@@ -101,7 +103,7 @@ export interface InboxMessage {
 }
 
 const MESSAGE_COLUMNS = `
-  id, kind, thread_id, source_id, author_id, author_name, body,
+  id, kind, thread_id, source_id, reply_target, author_id, author_name, body,
   intent, status, draft_reply, sent_reply, last_error,
   created_at, updated_at`;
 
@@ -193,6 +195,16 @@ const SUPPORT_KW = [
   '多久到',
   '配送',
   '信用卡',
+  // ── 依 2026-12-10 真實資料補充 ──
+  '展場',
+  '取貨',
+  '領取',
+  '領茶',
+  '到店',
+  '自取',
+  '營業時間',
+  '幾點',
+  '方便的時間',
   '發票',
   '收據',
   '貨號',
@@ -228,6 +240,20 @@ const INQUIRY_KW = [
   '規格',
   '目錄',
   '產品',
+  // ── 依 2026-12-10 真實資料補充 ──
+  // 實際客戶訊息裡出現、但原本漏掉的購買意圖句型。
+  '可以買嗎',
+  '購買商品',
+  '可以購買',
+  '買得到',
+  '哪裡有賣',
+  '哪裡可以買',
+  '有現貨',
+  '現貨',
+  '家庭號',
+  '絲襪奶茶',
+  '購買方式',
+  '訂購',
 ];
 
 /**
@@ -364,6 +390,37 @@ export async function ensureInboxTable(): Promise<void> {
     `CREATE INDEX IF NOT EXISTS idx_social_inbox_messages_status
        ON social_inbox_messages (status, created_at)`
   );
+
+  // ── reply_target:回覆時要用的目標 id ──
+  //
+  // 為什麼需要這個欄位：
+  //   貼文留言回覆要用的就是留言 id 本身；
+  //   但 Messenger 私訊回覆要用的 recipient.id 是 **PSID**，
+  //   而 PSID 是「人」的識別碼 —— 同一個人可以傳很多則訊息。
+  //
+  // 舊設計把 PSID 直接放在 source_id，配合 UNIQUE(kind, source_id)，
+  // 會導致同一個客戶只留一筆案件，且該筆一旦被標為 replied，
+  // 後續新訊息就會被完全忽略（ON CONFLICT 的 WHERE 條件擋掉）。
+  // 那在營運上就是「客人又問了一次，系統卻當作沒事發生」。
+  //
+  // 現在改成：source_id 存「唯一的一則訊息 id」（每則訊息都是獨立案件），
+  // reply_target 另存回覆時要用的 id（留言 id 或 PSID）。
+  await pool.query(
+    `ALTER TABLE social_inbox_messages
+       ADD COLUMN IF NOT EXISTS reply_target TEXT`
+  );
+  await pool.query(
+    `UPDATE social_inbox_messages
+        SET reply_target = source_id
+      WHERE reply_target IS NULL
+        AND kind = 'post_comment'`
+  );
+  await pool.query(
+    `UPDATE social_inbox_messages
+        SET reply_target = author_id
+      WHERE reply_target IS NULL
+        AND kind = 'messenger_dm'`
+  );
 }
 
 /** row → InboxMessage（時間欄位轉成 ISO 字串）。 */
@@ -373,6 +430,7 @@ function toMessage(row: any): InboxMessage {
     kind: row.kind as InboxKind,
     thread_id: String(row.thread_id),
     source_id: String(row.source_id),
+    reply_target: row.reply_target != null ? String(row.reply_target) : null,
     author_id: row.author_id != null ? String(row.author_id) : null,
     author_name: row.author_name != null ? String(row.author_name) : null,
     body: String(row.body ?? ''),
@@ -496,6 +554,7 @@ export async function syncInbox(opts?: {
         kind: 'post_comment',
         threadId: postId,
         sourceId: commentId,
+        replyTarget: commentId,
         authorId: c?.from?.id ?? null,
         authorName: c?.from?.name ?? null,
         body: c?.message ?? '',
@@ -528,8 +587,10 @@ export async function syncInbox(opts?: {
       const inserted = await insertIncoming({
         kind: 'messenger_dm',
         threadId: convId,
-        // DM 的 source_id 是 PSID —— 回覆時要拿它當 recipient.id
-        sourceId: fromId,
+        // source_id 用「這一則訊息」的 id → 同一客戶的多則訊息是獨立案件
+        sourceId: msgId,
+        // reply_target 才是 PSID —— 回覆時要拿它當 recipient.id
+        replyTarget: fromId,
         authorId: fromId,
         authorName: m?.from?.name ?? null,
         body: m?.message ?? '',
@@ -561,7 +622,10 @@ export async function syncInbox(opts?: {
 async function insertIncoming(input: {
   kind: InboxKind;
   threadId: string;
+  /** 唯一的一則訊息 id（留言 id 或 Messenger 訊息 id）—— 每則訊息都是獨立案件 */
   sourceId: string;
+  /** 回覆時要用的目標 id（留言 id 或 PSID） */
+  replyTarget: string;
   authorId: string | null;
   authorName: string | null;
   body: string;
@@ -574,11 +638,12 @@ async function insertIncoming(input: {
   });
   const { rows } = await pool.query(
     `INSERT INTO social_inbox_messages
-       (kind, thread_id, source_id, author_id, author_name, body,
+       (kind, thread_id, source_id, reply_target, author_id, author_name, body,
         intent, status, draft_reply)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 'drafted', $8)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'drafted', $9)
      ON CONFLICT (kind, source_id) DO UPDATE
         SET thread_id = EXCLUDED.thread_id,
+            reply_target = EXCLUDED.reply_target,
             author_id = EXCLUDED.author_id,
             author_name = EXCLUDED.author_name,
             body = EXCLUDED.body,
@@ -591,6 +656,7 @@ async function insertIncoming(input: {
       input.kind,
       input.threadId,
       input.sourceId,
+      input.replyTarget,
       input.authorId,
       input.authorName,
       input.body ?? '',

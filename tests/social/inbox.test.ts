@@ -318,9 +318,10 @@ describe('syncInbox（mock Graph + 真實 Neon）', () => {
 
     const all = await listInbox(undefined, 500);
     const mine = all.filter((m) => m.kind === 'messenger_dm');
-    expect(mine.map((m) => m.source_id)).toEqual([`${TAG}psid_1`]);
-    // source_id 存的是 PSID（回覆時要當 recipient.id）
-    expect(mine[0].source_id).toBe(`${TAG}psid_1`);
+    // source_id 是「這一則訊息」的 id → 每則訊息都是獨立案件
+    expect(mine.map((m) => m.source_id)).toEqual([`${TAG}msg_user`]);
+    // reply_target 才是 PSID（回覆時要當 recipient.id）
+    expect(mine[0].reply_target).toBe(`${TAG}psid_1`);
     expect(mine[0].thread_id).toBe(`${TAG}conv_1`);
   });
 
@@ -571,8 +572,9 @@ describe('dispatch（mock Graph）', () => {
     await syncInbox({ pageId: PAGE_ID, token: PAGE_TOKEN });
 
     const all = await listInbox(undefined, 500);
-    const msg = all.find((m) => m.source_id === `${TAG}psid_dm`)!;
+    const msg = all.find((m) => m.reply_target === `${TAG}psid_dm`)!;
     expect(msg.kind).toBe('messenger_dm');
+    expect(msg.source_id).toBe(`${TAG}msg_dm`);
 
     await approveReply(msg.id, '有的，[請確認庫存]。');
 
@@ -588,6 +590,68 @@ describe('dispatch（mock Graph）', () => {
 
     const after = await getInbox(msg.id);
     expect(after!.status).toBe('replied');
+  });
+
+  it('22b. ⚠️ 同一客戶的多則訊息是獨立案件（不會被覆蓋或忽略）', async () => {
+    // 真實資料驗證（2026-12-10）：Yi-Chia Chen 傳了 11 則、Stanley Chan 8 則。
+    // 舊設計用 PSID 當 source_id → UNIQUE 會讓同一客戶只留一筆，
+    // 而且該筆一旦標為 replied，後續新訊息會被 ON CONFLICT 的 WHERE 擋掉
+    // → 客人又問一次，系統卻當作沒事發生。
+    installGraphMock({
+      feed: { data: [] },
+      conversations: makeConversations([
+        {
+          id: `${TAG}msg_a1`,
+          message: '請問今天有貨嗎',
+          from: { id: `${TAG}psid_multi`, name: '多訊息客' },
+          created_time: new Date().toISOString(),
+        },
+        {
+          id: `${TAG}msg_a2`,
+          message: '可以請你們確認產品價格嗎？',
+          from: { id: `${TAG}psid_multi`, name: '多訊息客' },
+          created_time: new Date().toISOString(),
+        },
+        {
+          id: `${TAG}msg_a3`,
+          message: '明天可以領取嗎',
+          from: { id: `${TAG}psid_multi`, name: '多訊息客' },
+          created_time: new Date().toISOString(),
+        },
+      ]),
+    });
+
+    await syncInbox({ pageId: PAGE_ID, token: PAGE_TOKEN });
+
+    const all = await listInbox(undefined, 500);
+    const mine = all.filter(
+      (m) => m.kind === 'messenger_dm' && m.reply_target === `${TAG}psid_multi`
+    );
+
+    // 三則訊息 → 三個獨立案件
+    expect(mine.length).toBe(3);
+    expect(new Set(mine.map((m) => m.source_id)).size).toBe(3);
+    // 每筆都有獨立的 body（沒有被後來的訊息覆蓋）
+    const bodies = mine.map((m) => m.body).sort();
+    expect(bodies).toEqual([
+      '可以請你們確認產品價格嗎？',
+      '明天可以領取嗎',
+      '請問今天有貨嗎',
+    ]);
+
+    // 其中一筆標為 replied 後，其他兩筆仍然待處理（不會被連帶忽略）
+    await approveReply(mine[0].id, '回覆第一則');
+    await markReplied(mine[0].id, '回覆第一則');
+
+    const after = await listInbox(undefined, 500);
+    const stillOpen = after.filter(
+      (m) => m.kind === 'messenger_dm' && m.reply_target === `${TAG}psid_multi`
+    );
+    expect(stillOpen.length).toBe(3);
+    const replied = await getInbox(mine[0].id);
+    expect(replied!.status).toBe('replied');
+    expect((await getInbox(mine[1].id))!.status).not.toBe('replied');
+    expect((await getInbox(mine[2].id))!.status).not.toBe('replied');
   });
 
   it('23. 回覆失敗（code=10 時效）→ markFailed 且記錄錯誤', async () => {

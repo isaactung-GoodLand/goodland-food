@@ -131,7 +131,7 @@ export async function dispatchApprovedReplies(opts?: {
   const capped = Math.min(Math.max(Number(opts?.limit ?? 20) || 20, 1), 100);
 
   const { rows } = await pool.query(
-    `SELECT id, kind, thread_id, source_id, draft_reply
+    `SELECT id, kind, thread_id, source_id, reply_target, draft_reply
        FROM social_inbox_messages
       WHERE status = 'approved'
       ORDER BY updated_at ASC
@@ -147,7 +147,8 @@ export async function dispatchApprovedReplies(opts?: {
     const result = await sendReply({
       kind: row.kind as InboxKind,
       threadId: String(row.thread_id),
-      sourceId: String(row.source_id),
+      // reply_target 才是回覆時該用的 id（留言 id 或 PSID）
+      sourceId: String(row.reply_target ?? row.source_id),
       reply,
       token,
       pageId: opts?.pageId,
@@ -172,7 +173,8 @@ export async function dispatchOne(
   opts?: { token?: string; pageId?: string }
 ): Promise<SendReplyResult> {
   const { rows } = await pool.query(
-    `SELECT id, kind, thread_id, source_id FROM social_inbox_messages WHERE id = $1`,
+    `SELECT id, kind, thread_id, source_id, reply_target
+       FROM social_inbox_messages WHERE id = $1`,
     [id]
   );
   if (rows.length === 0) {
@@ -182,7 +184,7 @@ export async function dispatchOne(
   const result = await sendReply({
     kind: row.kind as InboxKind,
     threadId: String(row.thread_id),
-    sourceId: String(row.source_id),
+    sourceId: String(row.reply_target ?? row.source_id),
     reply,
     token: opts?.token,
     pageId: opts?.pageId,
