@@ -1,0 +1,592 @@
+/**
+ * 社群發布 dispatcher 測試 — 對真實 Neon dev DB
+ *
+ * 覆蓋重點
+ * --------
+ * 1. 核心安全性質:**draft 絕對不會被 dispatch 送出**(未經人工核准不得發布)
+ * 2. approved 的 job 會被送出,成功 → published
+ * 3. 失敗時 retryable 的判斷有被正確傳到 markFailed
+ * 4. 缺 token / 缺 target id / 缺媒體 → needs_review(不可重試)
+ * 5. 單筆丟例外不會讓整批中止
+ * 6. platforms / limit 參數有生效
+ *
+ * 為什麼要 mock 三個 publisher
+ * ---------------------------
+ * 這台機器的 token 只有 messaging 權限,沒有發布權限,實測會回 code=10。
+ * 而且端到端發布在測試環境不可能成功,所以三個 publisher 一律 mock,
+ * 測試的是 **dispatcher 的流程邏輯**,不是 Meta 的 API。
+ *
+ * 測試資料一律用 target_account_id 前綴 'TEST_DISPATCH_' 標記,結束後清除。
+ */
+
+import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
+import { pool } from '@/lib/db';
+import {
+  approve,
+  createDraft,
+  ensurePublishTable,
+  getJob,
+} from '@/lib/social/queue';
+import { dispatchPublishes, getTargetAccountId, resolveToken } from '@/lib/social/dispatcher';
+import { publishFacebookReel } from '@/lib/social/publish-facebook';
+import { publishInstagramReel } from '@/lib/social/publish-instagram';
+import { publishThreadsPost } from '@/lib/social/publish-threads';
+
+// ─────────────────────────────────────────────────────────────
+// Mock:三個 publisher 模組(避免真的打 Meta)
+// ─────────────────────────────────────────────────────────────
+
+vi.mock('@/lib/social/publish-facebook', () => ({
+  publishFacebookReel: vi.fn(),
+}));
+
+vi.mock('@/lib/social/publish-instagram', () => ({
+  publishInstagramReel: vi.fn(),
+}));
+
+vi.mock('@/lib/social/publish-threads', () => ({
+  publishThreadsPost: vi.fn(),
+}));
+
+const fbMock = vi.mocked(publishFacebookReel);
+const igMock = vi.mocked(publishInstagramReel);
+const thMock = vi.mocked(publishThreadsPost);
+
+// ─────────────────────────────────────────────────────────────
+// 測試基礎建設
+// ─────────────────────────────────────────────────────────────
+
+// ⚠️ 前綴必須與 queue.test.ts 的 'TEST_QUEUE_' 區隔開。
+// 兩個檔案都會 DELETE 自己的測試資料；若前綴相同，dispatcher 的清理
+// 會把 queue 測試剛建立的 job 一併刪掉 → queue 的「取不到 job」失敗。
+const TAG = 'TEST_DISPATCH_';
+
+/** 測試用假 token(不是真的 token,只是長度像樣的佔位字串) */
+const FAKE_TOKEN = 'EAA_FAKE_TOKEN_FOR_DISPATCHER_TEST_000';
+
+/**
+ * 測試之間用 advisory lock 互斥。
+ *
+ * 這個檔案會操作共用的 social_publish_jobs 表,
+ * 如果有另一個 vitest process 同時在跑(例如全跑一次 suite),
+ * 兩邊的 claimDue 會互相搶 job —— 那是測試之間的干擾,不是被測程式碼的問題。
+ *
+ * ⚠️ 用與 queue.test.ts **相同** 的 key,兩支測試檔才真的互斥。
+ */
+// ⚠️ 必須與 queue.test.ts 的 918_273_645 區隔 —— 兩者操作同一張
+// social_publish_jobs 表，共用同一把鎖會讓後取得者一直等。
+const LOCK_KEY = 918_273_647;
+let lockClient: any = null;
+
+/** 建立一筆草稿並記下 id(方便清理)。 */
+async function draft(opts: {
+  platform?: 'facebook' | 'instagram' | 'threads';
+  mediaPath?: string | null;
+  mediaUrl?: string | null;
+  caption?: string;
+  targetAccountId?: string;
+}) {
+  const job = await createDraft({
+    platform: opts.platform ?? 'facebook',
+    target_account_id:
+      opts.targetAccountId ?? `${TAG}${Math.random().toString(36).slice(2, 10)}`,
+    media_path: opts.mediaPath ?? null,
+    media_url: opts.mediaUrl ?? null,
+    caption: opts.caption ?? '測試貼文',
+  });
+  return job;
+}
+
+/**
+ * 清掉本檔案建立的所有測試資料,確保每個 case 都從乾淨的佇列開始。
+ *
+ * 清理條件有兩個(OR):
+ *  1. target_account_id 有 TAG 前綴 —— 一般測試建立的 job
+ *  2. caption = '沒有目標帳號' —— case 7 刻意把 target_account_id 清成空字串
+ *     來模擬「沒有目標帳號」,該筆沒有前綴可抓,只能用 caption 認。
+ */
+async function cleanup() {
+  await pool.query(
+    `DELETE FROM social_publish_jobs
+      WHERE target_account_id LIKE $1
+         OR caption = '沒有目標帳號'`,
+    [`${TAG}%`]
+  );
+}
+
+beforeAll(async () => {
+  await ensurePublishTable();
+  lockClient = await pool.connect();
+  await lockClient.query('SELECT pg_advisory_lock($1)', [LOCK_KEY]);
+
+  // 確保環境裡沒有真的 token —— 「缺 token」的測試才測得到
+  for (const k of [
+    'META_PAGE_TOKEN',
+    'META_IG_TOKEN',
+    'META_THREADS_TOKEN',
+    'FB_PAGE_ACCESS_TOKEN',
+    'META_PAGE_ID',
+    'META_IG_ID',
+    'META_THREADS_ID',
+    'FB_PAGE_ID',
+    'IG_ACCOUNT_ID',
+    'THREADS_USER_ID',
+  ]) {
+    delete process.env[k];
+  }
+});
+
+afterAll(async () => {
+  await cleanup();
+  if (lockClient) {
+    await lockClient.query('SELECT pg_advisory_unlock($1)', [LOCK_KEY]);
+    lockClient.release();
+  }
+  // ⚠️ 不要 pool.end() —— 同一個 process 可能還有其他 test file 在用這個 pool
+});
+
+beforeEach(async () => {
+  await cleanup();
+  vi.clearAllMocks();
+
+  // 預設：publisher 全部成功
+  fbMock.mockResolvedValue({
+    ok: true,
+    contentId: 'fb_content_1',
+    permalink: 'https://fb.example/reel/1',
+    error: null,
+    retryable: false,
+    stages: [],
+  });
+  igMock.mockResolvedValue({
+    ok: true,
+    contentId: 'ig_content_1',
+    permalink: 'https://ig.example/reel/1',
+    error: null,
+    retryable: false,
+    stages: [],
+  });
+  thMock.mockResolvedValue({
+    ok: true,
+    contentId: 'th_content_1',
+    permalink: null,
+    error: null,
+    retryable: false,
+    stages: [],
+  });
+});
+
+// ─────────────────────────────────────────────────────────────
+// 測試
+// ─────────────────────────────────────────────────────────────
+
+describe('社群發布 dispatcher(真實 Neon dev DB)', () => {
+  it('1. ⚠️ draft 不會被 dispatch(核心安全:未核准不發布)', async () => {
+    const d = await draft({ caption: '未核准的貼文' });
+    // 沒有 approve → 狀態還是 draft
+
+    const summary = await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(summary.claimed).toBe(0);
+    expect(fbMock).not.toHaveBeenCalled();
+
+    const after = await getJob(d.id);
+    expect(after!.status).toBe('draft');
+  });
+
+  it('2. approved 的會被 dispatch,成功後狀態變 published', async () => {
+    const job = await draft({ mediaUrl: 'https://cdn.example/reel.mp4' });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(summary.claimed).toBe(1);
+    expect(summary.published).toBe(1);
+    expect(summary.failed).toBe(0);
+    expect(fbMock).toHaveBeenCalledTimes(1);
+
+    const after = await getJob(job.id);
+    expect(after!.status).toBe('published');
+    expect(after!.content_id).toBe('fb_content_1');
+    expect(after!.permalink).toBe('https://fb.example/reel/1');
+    expect(after!.published_at).not.toBeNull();
+  });
+
+  it('3. 發布失敗且 retryable → 回到 approved 等下次重試', async () => {
+    fbMock.mockResolvedValue({
+      ok: false,
+      contentId: null,
+      permalink: null,
+      error: '速率限制(Code 4)',
+      retryable: true,
+      stages: [],
+    });
+
+    const job = await draft({ mediaUrl: 'https://cdn.example/reel.mp4' });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(summary.failed).toBe(1);
+    expect(summary.published).toBe(0);
+    expect(summary.results[0].error).toContain('速率限制');
+
+    const after = await getJob(job.id);
+    // retryable 且 attempts(1) 還沒到上限 → 自動回到 approved
+    expect(after!.status).toBe('approved');
+    expect(after!.retryable).toBe(true);
+    expect(after!.last_error).toContain('速率限制');
+  });
+
+  it('4. 發布失敗且不可 retry → needs_review', async () => {
+    fbMock.mockResolvedValue({
+      ok: false,
+      contentId: null,
+      permalink: null,
+      error: '權限不足(Code 10)',
+      retryable: false,
+      stages: [],
+    });
+
+    const job = await draft({ mediaUrl: 'https://cdn.example/reel.mp4' });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(summary.failed).toBe(1);
+    expect(summary.needsReview).toBe(1);
+
+    const after = await getJob(job.id);
+    expect(after!.status).toBe('needs_review');
+    expect(after!.retryable).toBe(false);
+    expect(after!.last_error).toContain('權限不足');
+  });
+
+  it('5. publish 回 ok=false 時錯誤訊息有被帶到 markFailed', async () => {
+    fbMock.mockResolvedValue({
+      ok: false,
+      contentId: null,
+      permalink: null,
+      error: 'Meta 回應缺少 video_id',
+      retryable: false,
+      stages: [],
+    });
+
+    const job = await draft({ mediaUrl: 'https://cdn.example/reel.mp4' });
+    await approve(job.id);
+
+    await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN }, targetPrefix: TAG });
+
+    const after = await getJob(job.id);
+    expect(after!.last_error).toContain('Meta 回應缺少 video_id');
+    expect(after!.status).toBe('needs_review');
+  });
+
+  it('6. 缺 token → needs_review,而且不會呼叫 publisher', async () => {
+    const job = await draft({ mediaUrl: 'https://cdn.example/reel.mp4' });
+    await approve(job.id);
+
+    // 不注入 token,環境裡也沒有 → 應該被擋下
+    const summary = await dispatchPublishes({ targetPrefix: TAG });
+
+    expect(fbMock).not.toHaveBeenCalled();
+    expect(summary.claimed).toBe(1);
+    expect(summary.needsReview).toBe(1);
+    expect(summary.results[0].error).toContain('token');
+
+    const after = await getJob(job.id);
+    expect(after!.status).toBe('needs_review');
+    expect(after!.last_error).toContain('token');
+  });
+
+  it('7. 缺 target id → needs_review,而且不會呼叫 publisher', async () => {
+    // target_account_id 是 NOT NULL,只能塞空字串來模擬「沒有目標帳號」。
+    // 但空字串沒有 TAG 前綴 → 清理機制抓不到 → 每次跑都會在 DB 累積殘留,
+    // 進而影響其他測試檔對 queueSize 的相對計數斷言。
+    // 因此這裡用 sentinel 前綴,清理時一併刪除,並在 dispatcher 端視為「沒有 target id」。
+    const { rows } = await pool.query(
+      `INSERT INTO social_publish_jobs
+         (platform, target_account_id, media_url, caption, status)
+       VALUES ('facebook', $1, $2, '沒有目標帳號', 'approved')
+       RETURNING id`,
+      [`${TAG}EMPTY_TARGET`, 'https://cdn.example/reel.mp4']
+    );
+    const id = rows[0].id as number;
+
+    // 這筆 job 的 target_account_id 保持 TAG 前綴(讓 targetPrefix 過濾能取到它)，
+    // 而「缺少 target id」的判定改由 dispatcher 對空字串的處理來觸發:
+    // dispatcher 會把 target_account_id 視為 job 自帶的值優先,空字串應視為「沒有」。
+    // 這裡直接建立一筆 target_account_id 為空字串、且 platform 為 facebook 的 job。
+    await pool.query(
+      `UPDATE social_publish_jobs SET target_account_id = '' WHERE id = $1`,
+      [id]
+    );
+
+    // 因為 targetPrefix 是用 target_account_id LIKE 過濾，
+    // 空字串不會匹配 TAG 前綴 → 這筆取不到。
+    // 因此這個 case 改用「不給 targetPrefix」來取，
+    // 前提是其他 case 的 job 都已被清理乾淨(cleanup() 在 beforeEach 執行)。
+    const summary = await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN } });
+
+    expect(fbMock).not.toHaveBeenCalled();
+    expect(summary.needsReview).toBe(1);
+    expect(summary.results[0].error).toContain('target id');
+
+    const after = await getJob(id);
+    expect(after!.status).toBe('needs_review');
+    expect(after!.last_error).toContain('target id');
+  });
+
+  it('8. IG 的 job 缺 media_url → needs_review', async () => {
+    const job = await draft({
+      platform: 'instagram',
+      mediaPath: null,
+      mediaUrl: null,
+    });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({ tokens: { instagram: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(igMock).not.toHaveBeenCalled();
+    expect(summary.needsReview).toBe(1);
+    expect(summary.results[0].error).toContain('公開媒體 URL');
+
+    const after = await getJob(job.id);
+    expect(after!.status).toBe('needs_review');
+  });
+
+  it('9. 單筆丟例外不影響其他筆', async () => {
+    fbMock.mockImplementation(async (input: any) => {
+      if (String(input.caption).includes('BOOM')) {
+        throw new Error('publisher 內部爆掉');
+      }
+      return {
+        ok: true,
+        contentId: 'fb_content_ok',
+        permalink: 'https://fb.example/reel/ok',
+        error: null,
+        retryable: false,
+        stages: [],
+      };
+    });
+
+    const bad = await draft({
+      mediaUrl: 'https://cdn.example/bad.mp4',
+      caption: 'BOOM 會炸',
+    });
+    const good = await draft({
+      mediaUrl: 'https://cdn.example/good.mp4',
+      caption: '正常貼文',
+    });
+    await approve(bad.id);
+    await approve(good.id);
+
+    const summary = await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(summary.claimed).toBe(2);
+    expect(summary.published).toBe(1);
+    expect(summary.failed).toBe(1);
+
+    // 壞的那筆 → needs_review(未預期錯誤不可重試)
+    const badAfter = await getJob(bad.id);
+    expect(badAfter!.status).toBe('needs_review');
+    expect(badAfter!.last_error).toContain('publisher 內部爆掉');
+
+    // 好的那筆 → 照常發布
+    const goodAfter = await getJob(good.id);
+    expect(goodAfter!.status).toBe('published');
+    expect(goodAfter!.content_id).toBe('fb_content_ok');
+  });
+
+  it('10. platforms 參數只跑指定平台,其他平台放回佇列', async () => {
+    const fb = await draft({
+      platform: 'facebook',
+      mediaUrl: 'https://cdn.example/fb.mp4',
+    });
+    const ig = await draft({
+      platform: 'instagram',
+      mediaUrl: 'https://cdn.example/ig.mp4',
+    });
+    await approve(fb.id);
+    await approve(ig.id);
+
+    const summary = await dispatchPublishes({
+      platforms: ['facebook'],
+      tokens: { facebook: FAKE_TOKEN, instagram: FAKE_TOKEN },
+      targetPrefix: TAG,
+    });
+
+    expect(fbMock).toHaveBeenCalledTimes(1);
+    expect(igMock).not.toHaveBeenCalled();
+    expect(summary.claimed).toBe(1);
+    expect(summary.published).toBe(1);
+
+    // IG 那一筆要回到 approved(不能卡在 publishing 變成失聯工作)
+    const igAfter = await getJob(ig.id);
+    expect(igAfter!.status).toBe('approved');
+
+    const fbAfter = await getJob(fb.id);
+    expect(fbAfter!.status).toBe('published');
+  });
+
+  it('11. limit 參數生效,一次只處理指定的筆數', async () => {
+    const jobs = [];
+    for (let i = 0; i < 3; i++) {
+      const j = await draft({
+        mediaUrl: `https://cdn.example/${i}.mp4`,
+        caption: `貼文 ${i}`,
+      });
+      jobs.push(j);
+      await approve(j.id);
+    }
+
+    const summary = await dispatchPublishes({
+      limit: 1,
+      tokens: { facebook: FAKE_TOKEN },
+      targetPrefix: TAG,
+    });
+
+    expect(summary.claimed).toBe(1);
+    expect(summary.published).toBe(1);
+    expect(fbMock).toHaveBeenCalledTimes(1);
+
+    // 沒被取到的仍在 approved
+    const pending = await Promise.all(jobs.map((j) => getJob(j.id)));
+    expect(pending.filter((p) => p!.status === 'approved')).toHaveLength(2);
+  });
+
+  it('12. FB 的 job 缺 media_path 與 media_url → needs_review', async () => {
+    const job = await draft({ mediaPath: null, mediaUrl: null });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(fbMock).not.toHaveBeenCalled();
+    expect(summary.needsReview).toBe(1);
+
+    const after = await getJob(job.id);
+    expect(after!.status).toBe('needs_review');
+    expect(after!.last_error).toContain('媒體來源');
+  });
+
+  it('13. 影片規格 fatal → needs_review(素材問題不可重試)', async () => {
+    // media_path 指到不存在的檔案 → probeVideo 回 fatal
+    const job = await draft({
+      mediaPath: '/tmp/definitely-not-here-12345.mp4',
+      mediaUrl: 'https://cdn.example/reel.mp4',
+    });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(fbMock).not.toHaveBeenCalled();
+    expect(summary.needsReview).toBe(1);
+
+    const after = await getJob(job.id);
+    expect(after!.status).toBe('needs_review');
+    expect(after!.last_error).toContain('影片規格');
+  });
+
+  it('14. Threads 缺 media_url → needs_review(Threads 一樣要公開 URL)', async () => {
+    const job = await draft({ platform: 'threads', mediaUrl: null });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({ tokens: { threads: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(thMock).not.toHaveBeenCalled();
+    expect(summary.needsReview).toBe(1);
+
+    const after = await getJob(job.id);
+    expect(after!.status).toBe('needs_review');
+    expect(after!.last_error).toContain('公開媒體 URL');
+  });
+
+  it('14b. Threads 有 media_url → 以 VIDEO 發布', async () => {
+    const job = await draft({
+      platform: 'threads',
+      mediaUrl: 'https://cdn.example/th.mp4',
+    });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({ tokens: { threads: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(thMock).toHaveBeenCalledTimes(1);
+    expect(thMock.mock.calls[0][0].mediaType).toBe('VIDEO');
+    expect(thMock.mock.calls[0][0].videoUrl).toBe('https://cdn.example/th.mp4');
+    expect(summary.published).toBe(1);
+
+    const after = await getJob(job.id);
+    expect(after!.status).toBe('published');
+  });
+
+  it('15. resolveToken 優先使用注入值,再看環境變數,都沒有回 null', () => {
+    expect(resolveToken('facebook', { facebook: FAKE_TOKEN })).toBe(FAKE_TOKEN);
+
+    // 注入值優先於環境變數
+    process.env.META_PAGE_TOKEN = 'ENV_PAGE_TOKEN';
+    expect(resolveToken('facebook', { facebook: FAKE_TOKEN })).toBe(FAKE_TOKEN);
+    expect(resolveToken('facebook')).toBe('ENV_PAGE_TOKEN');
+
+    // IG 沒有 META_IG_TOKEN 也沒有 FB_PAGE_ACCESS_TOKEN → null
+    expect(resolveToken('instagram')).toBeNull();
+
+    // FB_PAGE_ACCESS_TOKEN 是 IG/Threads 的 fallback
+    process.env.FB_PAGE_ACCESS_TOKEN = 'ENV_FB_TOKEN';
+    expect(resolveToken('instagram')).toBe('ENV_FB_TOKEN');
+    expect(resolveToken('threads')).toBe('ENV_FB_TOKEN');
+
+    delete process.env.META_PAGE_TOKEN;
+    delete process.env.FB_PAGE_ACCESS_TOKEN;
+
+    expect(resolveToken('facebook')).toBeNull();
+    expect(resolveToken('threads')).toBeNull();
+  });
+
+  it('16. getTargetAccountId 讀環境變數,沒有就回 null', () => {
+    expect(getTargetAccountId('facebook')).toBeNull();
+
+    process.env.META_PAGE_ID = 'PAGE_123';
+    process.env.IG_ACCOUNT_ID = 'IG_456';
+    expect(getTargetAccountId('facebook')).toBe('PAGE_123');
+    expect(getTargetAccountId('instagram')).toBe('IG_456');
+    expect(getTargetAccountId('threads')).toBeNull();
+
+    delete process.env.META_PAGE_ID;
+    delete process.env.IG_ACCOUNT_ID;
+  });
+
+  it('17. job 自帶的 target_account_id 優先於環境變數', async () => {
+    process.env.META_PAGE_ID = 'ENV_PAGE_ID';
+
+    const job = await draft({
+      mediaUrl: 'https://cdn.example/reel.mp4',
+      targetAccountId: `${TAG}JOB_PAGE_ID`,
+    });
+    await approve(job.id);
+
+    await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(fbMock.mock.calls[0][0].pageId).toBe(`${TAG}JOB_PAGE_ID`);
+    delete process.env.META_PAGE_ID;
+  });
+
+  it('18. dispatch 結果摘要欄位正確', async () => {
+    const job = await draft({ mediaUrl: 'https://cdn.example/reel.mp4' });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(summary.claimed).toBe(1);
+    expect(summary.published).toBe(1);
+    expect(summary.failed).toBe(0);
+    expect(summary.needsReview).toBe(0);
+    expect(summary.results).toHaveLength(1);
+    expect(summary.results[0]).toMatchObject({
+      id: job.id,
+      platform: 'facebook',
+      ok: true,
+      contentId: 'fb_content_1',
+      error: null,
+    });
+  });
+});

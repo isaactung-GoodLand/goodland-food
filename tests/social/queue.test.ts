@@ -67,7 +67,7 @@ async function approveAndClaim(jobId: number) {
  */
 async function claimMine(jobId: number) {
   for (let i = 0; i < 20; i++) {
-    const claimed = await claimDue(50);
+    const claimed = await claimDue(50, undefined, TAG);
     const mine = claimed.find((c) => c.id === jobId);
     if (mine) return mine;
     if (claimed.length === 0) break;
@@ -108,6 +108,8 @@ describe('社群發布佇列(真實 Neon dev DB)', () => {
 
   it('2. ⚠️ draft 不能被 claimDue 取到(核心安全)', async () => {
     const job = await draft();
+    // 這個 case 要確認「整個佇列裡都沒有 draft 被取到」，
+    // 所以刻意不加 targetPrefix —— 必須做全域取件才有意義。
     const claimed = await claimDue(10);
     expect(claimed.map((c) => c.id)).not.toContain(job.id);
 
@@ -152,7 +154,7 @@ describe('社群發布佇列(真實 Neon dev DB)', () => {
     const a = await draft();
     await approve(a.id);
 
-    const claimed = await claimDue(50);
+    const claimed = await claimDue(50, undefined, TAG);
     expect(claimed.map((c) => c.id)).toContain(a.id);
     expect(claimed.map((c) => c.id)).not.toContain(d.id);
     for (const c of claimed) {
@@ -277,6 +279,8 @@ describe('社群發布佇列(真實 Neon dev DB)', () => {
       `UPDATE social_publish_jobs SET attempts = max_attempts WHERE id = $1`,
       [job.id]
     );
+    // 這個 case 要確認「整個佇列裡都沒有 draft 被取到」，
+    // 所以刻意不加 targetPrefix —— 必須做全域取件才有意義。
     const claimed = await claimDue(10);
     expect(claimed.map((c) => c.id)).not.toContain(job.id);
 

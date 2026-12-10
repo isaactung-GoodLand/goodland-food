@@ -1,0 +1,445 @@
+/**
+ * 社群發布 dispatcher — 真正去跑佇列的執行器
+ *
+ * 為什麼需要這一支
+ * --------------
+ * queue.ts 只是一個「資料表 + 狀態機」,approve/reject route 只做人工核准。
+ * 如果沒有 dispatcher,approved 的 job 會永遠卡在 approved 沒有人送出。
+ * 這支模組就是那個「有人去跑」的東西。
+ *
+ * 流程
+ * ----
+ *   ensurePublishTable()
+ *     → claimDue(limit)          // 只會拿到 approved 的(核心安全閘門在 queue 裡)
+ *       → 逐筆處理(每一筆都包 try/catch,單筆失敗不影響其他筆)
+ *         → 檢查 token / target id / 媒體來源 / 影片規格
+ *           → 呼叫對應平台的 publish* 函式
+ *             → ok      → markPublished(id, contentId, permalink)
+ *             → 失敗     → markFailed(id, error, retryable)
+ *                          不可重試者由 markFailed 轉 needs_review
+ *
+ * ⚠️ 核心安全性質
+ *    dispatcher 只會拿到 approved 的 job(draft 絕不會被取到),
+ *    所以「未經人工核准的內容不可能被送出去」這個保證在這裡同樣成立。
+ *
+ * Token / 目標帳號
+ * ---------------
+ * 一律從環境變數讀取,程式碼裡不寫死任何 token 值。
+ * 找不到時回 null,該筆 job 直接轉 needs_review(不可重試),
+ * 因為「設定沒有 token」重跑一百次結果都一樣。
+ *
+ * 環境變數對照
+ *   Facebook : META_PAGE_TOKEN     → FB_PAGE_ACCESS_TOKEN
+ *              META_PAGE_ID        → FB_PAGE_ID
+ *   Instagram: META_IG_TOKEN       → FB_PAGE_ACCESS_TOKEN(IG 用 Page token 也行)
+ *              META_IG_ID          → IG_ACCOUNT_ID
+ *   Threads  : META_THREADS_TOKEN  → FB_PAGE_ACCESS_TOKEN
+ *              META_THREADS_ID     → THREADS_USER_ID
+ *
+ * job 自己的 target_account_id 優先於環境變數(queue schema 就是這樣設計的)。
+ */
+
+import { pool } from '@/lib/db';
+import { scrubToken } from '@/lib/social/graph';
+import {
+  claimDue,
+  ensurePublishTable,
+  markFailed,
+  markPublished,
+  setNeedsReview,
+  type PublishJob,
+  type SocialPlatform,
+} from '@/lib/social/queue';
+import { publishFacebookReel } from '@/lib/social/publish-facebook';
+import { publishInstagramReel } from '@/lib/social/publish-instagram';
+import { publishThreadsPost } from '@/lib/social/publish-threads';
+import { checkForPlatform, probeVideo } from '@/lib/social/video-spec';
+
+// ─────────────────────────────────────────────────────────────
+// 型別
+// ─────────────────────────────────────────────────────────────
+
+/** 發布結果的最小結構(三個 publisher 都符合這個形狀)。 */
+export interface DispatchOutcome {
+  ok: boolean;
+  contentId: string | null;
+  permalink: string | null;
+  error: string | null;
+  retryable: boolean;
+}
+
+export interface DispatchOptions {
+  /** 只跑這個平台,不給就全部 */
+  platforms?: SocialPlatform[];
+  /** 一次最多處理幾筆 */
+  limit?: number;
+  /** 測試用:注入 token */
+  tokens?: Partial<Record<SocialPlatform, string>>;
+  /**
+   * 只處理 target_account_id 符合此前綴的 job。
+   *
+   * 測試隔離用 —— 正式運作時不要設。
+   */
+  targetPrefix?: string;
+}
+
+export interface DispatchResultItem {
+  id: number;
+  platform: SocialPlatform;
+  ok: boolean;
+  contentId: string | null;
+  error: string | null;
+}
+
+export interface DispatchSummary {
+  /** 實際處理的筆數(不含被平台篩選略過的) */
+  claimed: number;
+  published: number;
+  failed: number;
+  /** 最終會落到 needs_review 的筆數(setNeedsReview + 不可重試的失敗) */
+  needsReview: number;
+  results: DispatchResultItem[];
+}
+
+// ─────────────────────────────────────────────────────────────
+// 環境變數對照表
+// ─────────────────────────────────────────────────────────────
+
+/** 各平台的 token 環境變數(依序 fallback) */
+const TOKEN_ENV: Record<SocialPlatform, readonly string[]> = {
+  facebook: ['META_PAGE_TOKEN', 'FB_PAGE_ACCESS_TOKEN'],
+  instagram: ['META_IG_TOKEN', 'FB_PAGE_ACCESS_TOKEN'],
+  threads: ['META_THREADS_TOKEN', 'FB_PAGE_ACCESS_TOKEN'],
+};
+
+/** 各平台的目標帳號 id 環境變數(依序 fallback) */
+const ACCOUNT_ENV: Record<SocialPlatform, readonly string[]> = {
+  facebook: ['META_PAGE_ID', 'FB_PAGE_ID'],
+  instagram: ['META_IG_ID', 'IG_ACCOUNT_ID'],
+  threads: ['META_THREADS_ID', 'THREADS_USER_ID'],
+};
+
+/** 一次最多處理幾筆的預設值 */
+const DEFAULT_LIMIT = 5;
+
+/** 一次最多處理幾筆的上限(避免一次打爆 Meta 額度) */
+const MAX_LIMIT = 50;
+
+// ─────────────────────────────────────────────────────────────
+// Token / 目標帳號解析
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 解析某個平台要用的 access token。
+ *
+ * 順序:注入的 token(測試用) → 環境變數 fallback 鏈。
+ * 找不到回 null —— 呼叫端要把它當成 needs_review 處理,不該硬送出。
+ */
+export function resolveToken(
+  platform: SocialPlatform,
+  injected?: Partial<Record<SocialPlatform, string>>
+): string | null {
+  const provided = injected?.[platform];
+  if (typeof provided === 'string' && provided.trim() !== '') {
+    return provided.trim();
+  }
+  for (const key of TOKEN_ENV[platform] ?? []) {
+    const v = process.env[key];
+    if (typeof v === 'string' && v.trim() !== '') return v.trim();
+  }
+  return null;
+}
+
+/**
+ * 解析某個平台的目標帳號 id(Page id / IG id / Threads user id)。
+ *
+ * 只看環境變數;job 自己帶的 target_account_id 由呼叫端優先採用。
+ */
+export function getTargetAccountId(platform: SocialPlatform): string | null {
+  for (const key of ACCOUNT_ENV[platform] ?? []) {
+    const v = process.env[key];
+    if (typeof v === 'string' && v.trim() !== '') return v.trim();
+  }
+  return null;
+}
+
+// ─────────────────────────────────────────────────────────────
+// 內部工具
+// ─────────────────────────────────────────────────────────────
+
+/** 把錯誤物件轉成可存進 DB 的字串。 */
+function toErrorString(e: unknown): string {
+  if (e instanceof Error) return `[error] ${e.message}`.slice(0, 500);
+  return `[error] ${String(e)}`.slice(0, 500);
+}
+
+/**
+ * 把被平台篩選略過的 job 放回 approved。
+ *
+ * claimDue 是全域取件(FOR UPDATE SKIP LOCKED),不帶平台條件,
+ * 所以指定 platforms 時會連帶取到別平台的 job。
+ * 這些 job 必須放回去,否則會卡在 publishing 變成「失聯的工作」。
+ *
+ * attempts 同步減回去 —— 這筆根本沒被嘗試過,不該消耗重試額度。
+ */
+async function releaseClaim(id: number): Promise<void> {
+  await pool.query(
+    `UPDATE social_publish_jobs
+        SET status = 'approved',
+            attempts = GREATEST(attempts - 1, 0),
+            updated_at = NOW()
+      WHERE id = $1 AND status = 'publishing'`,
+    [id]
+  );
+}
+
+/**
+ * 檢查影片規格(只在有本地檔案時能做)。
+ *
+ * IG/Threads 只能用公開 URL,Meta 端自己去抓 —— 本地沒有檔案就沒得檢查,
+ * 這種情況交給 publisher 模組去做參數驗證。
+ *
+ * @returns null 代表通過;字串代表不通過的原因
+ */
+async function checkVideoSpec(
+  job: PublishJob
+): Promise<string | null> {
+  if (!job.media_path) return null;
+  const probe = await probeVideo(job.media_path);
+  const result = checkForPlatform(probe, job.platform);
+  if (result.ok) return null;
+  const detail = (result.fatal.length ? result.fatal : result.issues).join('、');
+  return `影片規格不符（${job.platform}）：${detail}`;
+}
+
+/** 依平台呼叫對應的 publisher。 */
+async function callPublisher(
+  job: PublishJob,
+  accountId: string,
+  token: string
+): Promise<DispatchOutcome> {
+  if (job.platform === 'facebook') {
+    const r = await publishFacebookReel({
+      pageId: accountId,
+      pageToken: token,
+      filePath: job.media_path,
+      fileUrl: job.media_url,
+      caption: job.caption ?? '',
+    });
+    return r;
+  }
+
+  if (job.platform === 'instagram') {
+    const r = await publishInstagramReel({
+      igUserId: accountId,
+      token,
+      videoUrl: job.media_url as string,
+      caption: job.caption ?? '',
+    });
+    return r;
+  }
+
+  // Threads:只走 VIDEO(media_url 由呼叫端檢查過一定存在)
+  const r = await publishThreadsPost({
+    threadsUserId: accountId,
+    token,
+    videoUrl: job.media_url,
+    mediaType: 'VIDEO',
+    text: job.caption ?? '',
+  });
+  return r;
+}
+
+// ─────────────────────────────────────────────────────────────
+// 主流程
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 執行一次發布批次。
+ *
+ * 每一筆 job 都包在 try/catch 裡 —— 單筆失敗(連例外)都不能讓整批中止,
+ * 否則一筆壞掉的素材會擋住後面所有排程中的內容。
+ */
+export async function dispatchPublishes(
+  opts?: DispatchOptions
+): Promise<DispatchSummary> {
+  const summary: DispatchSummary = {
+    claimed: 0,
+    published: 0,
+    failed: 0,
+    needsReview: 0,
+    results: [],
+  };
+
+  await ensurePublishTable();
+
+  const limit = Math.min(
+    Math.max(Number(opts?.limit ?? DEFAULT_LIMIT) || DEFAULT_LIMIT, 1),
+    MAX_LIMIT
+  );
+  const platformFilter =
+    opts?.platforms && opts.platforms.length > 0
+      ? new Set<SocialPlatform>(opts.platforms)
+      : null;
+
+  // 只會拿到 approved 的 job(draft 絕不會被取到)
+  // 平台過濾在 SQL 層完成,不會誤鎖其他平台的 job。
+  const claimed = await claimDue(
+    limit,
+    platformFilter ? [...platformFilter] : undefined,
+    opts?.targetPrefix
+  );
+
+  for (const job of claimed) {
+    // 保險:平台篩選已在 SQL 層完成,正常情況下不會進入這個分支。
+    // 若不符則放回佇列,不影響其他 job。
+    if (platformFilter && !platformFilter.has(job.platform)) {
+      try {
+        await releaseClaim(job.id);
+      } catch (e) {
+        console.error(
+          `[social/dispatch] 放回 job ${job.id} 失敗: ${toErrorString(e)}`
+        );
+      }
+      continue;
+    }
+
+    summary.claimed += 1;
+
+    try {
+      // ── 1. token ──
+      const token = resolveToken(job.platform, opts?.tokens);
+      if (!token) {
+        const detail = `缺少 token（${job.platform}）`;
+        await setNeedsReview(job.id, detail);
+        summary.needsReview += 1;
+        summary.results.push({
+          id: job.id,
+          platform: job.platform,
+          ok: false,
+          contentId: null,
+          error: detail,
+        });
+        continue;
+      }
+
+      // ── 2. 目標帳號 id(job 自己的優先)──
+      const accountId =
+        job.target_account_id?.trim() || getTargetAccountId(job.platform);
+      if (!accountId) {
+        const detail = `缺少 target id（${job.platform}）`;
+        await setNeedsReview(job.id, detail);
+        summary.needsReview += 1;
+        summary.results.push({
+          id: job.id,
+          platform: job.platform,
+          ok: false,
+          contentId: null,
+          error: detail,
+        });
+        continue;
+      }
+
+      // ── 3. 媒體來源 ──
+      if (job.platform === 'instagram' || job.platform === 'threads') {
+        // IG/Threads 一定要公開 URL(Meta 端自己去抓)
+        if (!job.media_url) {
+          const detail = '缺少公開媒體 URL';
+          await setNeedsReview(job.id, detail);
+          summary.needsReview += 1;
+          summary.results.push({
+            id: job.id,
+            platform: job.platform,
+            ok: false,
+            contentId: null,
+            error: detail,
+          });
+          continue;
+        }
+      } else if (!job.media_path && !job.media_url) {
+        // Facebook 可以用本地檔(rupload 上傳)或公開 URL,兩者皆無 → 沒東西可發
+        const detail = '缺少媒體來源（media_path 或 media_url）';
+        await setNeedsReview(job.id, detail);
+        summary.needsReview += 1;
+        summary.results.push({
+          id: job.id,
+          platform: job.platform,
+          ok: false,
+          contentId: null,
+          error: detail,
+        });
+        continue;
+      }
+
+      // ── 4. 影片規格(有本地檔才檢查)──
+      const specIssue = await checkVideoSpec(job);
+      if (specIssue) {
+        // 素材問題 → 不可重試,重跑也不會變好
+        await setNeedsReview(job.id, specIssue);
+        summary.needsReview += 1;
+        summary.results.push({
+          id: job.id,
+          platform: job.platform,
+          ok: false,
+          contentId: null,
+          error: specIssue,
+        });
+        continue;
+      }
+
+      // ── 5. 發布 ──
+      const outcome = await callPublisher(job, accountId, token);
+
+      if (outcome.ok) {
+        await markPublished(job.id, outcome.contentId, outcome.permalink);
+        summary.published += 1;
+        summary.results.push({
+          id: job.id,
+          platform: job.platform,
+          ok: true,
+          contentId: outcome.contentId,
+          error: null,
+        });
+        continue;
+      }
+
+      // ── 6. 失敗 ──
+      const message = scrubToken(
+        outcome.error || '發布失敗（未提供原因）',
+        token
+      );
+      await markFailed(job.id, message, !!outcome.retryable);
+      summary.failed += 1;
+      if (!outcome.retryable) summary.needsReview += 1;
+      summary.results.push({
+        id: job.id,
+        platform: job.platform,
+        ok: false,
+        contentId: null,
+        error: message,
+      });
+    } catch (e) {
+      // 單筆例外不讓整批中止。publisher 模組契約上不會丟例外,
+      // 真丟出來代表未預期的問題 → 不可重試,交人工看。
+      const message = scrubToken(toErrorString(e), resolveToken(job.platform, opts?.tokens));
+      try {
+        await markFailed(job.id, message, false);
+      } catch (inner) {
+        console.error(
+          `[social/dispatch] 記錄 job ${job.id} 失敗狀態時又出錯: ${toErrorString(inner)}`
+        );
+      }
+      summary.failed += 1;
+      summary.needsReview += 1;
+      summary.results.push({
+        id: job.id,
+        platform: job.platform,
+        ok: false,
+        contentId: null,
+        error: message,
+      });
+    }
+  }
+
+  return summary;
+}

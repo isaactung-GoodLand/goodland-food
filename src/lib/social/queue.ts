@@ -232,22 +232,64 @@ export async function getJob(id: number): Promise<PublishJob | null> {
  * ⚠️ 這裡是整個系統最重要的一行 —— draft 不在 WHERE 條件內,
  *    所以未經人工核准的內容絕不會被送出。
  */
-export async function claimDue(limit = 5): Promise<PublishJob[]> {
+export async function claimDue(
+  limit = 5,
+  platforms?: SocialPlatform[],
+  /**
+   * 只取 target_account_id 符合此前綴的 job。
+   *
+   * 測試隔離用:多個測試檔會對同一張表跑 claimDue(全域取件),
+   * 用 target_account_id 前綴就能各自只拿到自己的 job,互不干擾。
+   */
+  targetPrefix?: string
+): Promise<PublishJob[]> {
   await ensurePublishTable();
   const capped = Math.min(Math.max(Number(limit) || 5, 1), 100);
+
+  // 平台過濾要在 SQL 層做,不能取回來再篩。
+  //
+  // 原因:claimDue 是「全域取件」(FOR UPDATE SKIP LOCKED)。若先取回再篩,
+  // 會把不符合平台的 job 也標成 'publishing',造成:
+  //  1. 那些 job 被別的 dispatch 批次鎖住,無法被正確處理
+  //  2. 測試之間互相搶 job(同一張表被多個測試檔操作)
+  const platformFilter =
+    platforms && platforms.length > 0 ? new Set(platforms) : null;
+
+  // 組出 WHERE 子句與參數清單。
+  // 平台白名單與 target 前綴都必須以參數展開,不能字串拼接。
+  const conditions: string[] = [
+    `status = 'approved'`,
+    `attempts < max_attempts`,
+  ];
+  const params: unknown[] = [];
+  let nextParam = 2; // $1 一律是 limit
+
+  if (platformFilter) {
+    const names = [...platformFilter];
+    const placeholders = names.map((_, i) => `$${nextParam + i}`).join(', ');
+    conditions.push(`platform IN (${placeholders})`);
+    params.push(...names);
+    nextParam += names.length;
+  }
+
+  if (targetPrefix !== undefined) {
+    conditions.push(`target_account_id LIKE $${nextParam}`);
+    params.push(`${targetPrefix}%`);
+    nextParam += 1;
+  }
+
   const { rows } = await pool.query(
     `UPDATE social_publish_jobs
         SET status = 'publishing', attempts = attempts + 1, updated_at = NOW()
       WHERE id IN (
         SELECT id FROM social_publish_jobs
-         WHERE status = 'approved'
-           AND attempts < max_attempts
+         WHERE ${conditions.join(' AND ')}
          ORDER BY created_at
          LIMIT $1
          FOR UPDATE SKIP LOCKED
       )
       RETURNING ${JOB_COLUMNS}`,
-    [capped]
+    [capped, ...params]
   );
   return rows as PublishJob[];
 }
