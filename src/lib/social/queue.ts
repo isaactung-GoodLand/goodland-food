@@ -1,0 +1,322 @@
+/**
+ * 社群發布佇列 — 人工核准閘門
+ *
+ * Meta 發布是「對外公開」動作,所以流程多一道人工核准:
+ *
+ *   draft ──人工核准──▶ approved ──dispatch 取件──▶ publishing
+ *      ▲                    │                          │
+ *      │                    │                          ├─▶ published
+ *      └──退回(rejected)─────┘                          ├─▶ needs_review
+ *                                                        └─▶ approved(可重試時)
+ *
+ * ⚠️ 核心安全性質:**draft 絕對不會被 claimDue 取到**。
+ *    也就是說沒有經過人工核准的內容,不可能被送出去。
+ *
+ * 用 Neon 的表當佇列(而不是記憶體):Vercel serverless 每次呼叫都是新 instance,
+ * 記憶體佇列會遺失 —— 這跟 messaging/outbox 是同一個理由。
+ */
+
+import { pool } from '@/lib/db';
+
+export type PublishStatus =
+  | 'draft'
+  | 'approved'
+  | 'publishing'
+  | 'published'
+  | 'failed'
+  | 'needs_review'
+  | 'rejected';
+
+export type SocialPlatform = 'facebook' | 'instagram' | 'threads';
+
+export const PUBLISH_STATUSES: readonly PublishStatus[] = [
+  'draft',
+  'approved',
+  'publishing',
+  'published',
+  'failed',
+  'needs_review',
+  'rejected',
+];
+
+export const SOCIAL_PLATFORMS: readonly SocialPlatform[] = [
+  'facebook',
+  'instagram',
+  'threads',
+];
+
+export interface PublishJob {
+  id: number;
+  platform: SocialPlatform;
+  target_account_id: string; // Page id / IG id / Threads user id
+  media_path: string | null; // 本地路徑
+  media_url: string | null; // 公開 URL(IG/Threads 必填)
+  caption: string;
+  status: PublishStatus;
+  attempts: number;
+  content_id: string | null;
+  permalink: string | null;
+  last_error: string | null;
+  retryable: boolean | null;
+  approved_at: string | null;
+  published_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/**
+ * 發布結果的結構性描述。
+ *
+ * 刻意在此地自己定義一份(而不是 import publisher 模組)，
+ * 這樣 publisher 模組還沒生出來時 queue 依然可以編譯。
+ * publisher 回傳的 PublishResult 只要結構相容即可。
+ */
+export interface PublishOutcome {
+  ok: boolean;
+  contentId: string | null;
+  permalink: string | null;
+  error: string | null;
+  retryable: boolean;
+  stages: { step: string; ok: boolean; detail?: string }[];
+}
+
+/** 建立草稿的輸入。 */
+export interface CreateDraftInput {
+  platform: SocialPlatform;
+  target_account_id: string;
+  media_path?: string | null;
+  media_url?: string | null;
+  caption: string;
+}
+
+/** 預設最大重試次數。 */
+export const DEFAULT_MAX_ATTEMPTS = 3;
+
+const JOB_COLUMNS = `
+  id, platform, target_account_id, media_path, media_url, caption,
+  status, attempts, content_id, permalink, last_error, retryable,
+  approved_at, published_at, created_at, updated_at`;
+
+/** 確保佇列表存在(冪等)。 */
+export async function ensurePublishTable(): Promise<void> {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS social_publish_jobs (
+      id                SERIAL PRIMARY KEY,
+      platform          TEXT NOT NULL,
+      target_account_id TEXT NOT NULL,
+      media_path        TEXT,
+      media_url         TEXT,
+      caption           TEXT NOT NULL DEFAULT '',
+      status            TEXT NOT NULL DEFAULT 'draft',
+      attempts          INTEGER NOT NULL DEFAULT 0,
+      max_attempts      INTEGER NOT NULL DEFAULT 3,
+      content_id        TEXT,
+      permalink         TEXT,
+      last_error        TEXT,
+      retryable         BOOLEAN,
+      approved_at       TIMESTAMPTZ,
+      published_at      TIMESTAMPTZ,
+      created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_social_publish_jobs_status
+       ON social_publish_jobs (status, created_at)`
+  );
+}
+
+/** 建立一份草稿 —— 狀態一定是 draft,不會自動發。 */
+export async function createDraft(input: CreateDraftInput): Promise<PublishJob> {
+  await ensurePublishTable();
+  const { rows } = await pool.query(
+    `INSERT INTO social_publish_jobs
+       (platform, target_account_id, media_path, media_url, caption, status)
+     VALUES ($1, $2, $3, $4, $5, 'draft')
+     RETURNING ${JOB_COLUMNS}`,
+    [
+      input.platform,
+      input.target_account_id,
+      input.media_path ?? null,
+      input.media_url ?? null,
+      input.caption ?? '',
+    ]
+  );
+  return rows[0] as PublishJob;
+}
+
+/**
+ * 人工核准。只接受 draft / rejected。
+ *
+ * 其他狀態(例如 approved / publishing / published)一律拒絕 ——
+ * 避免重複核准造成重複發佈。
+ */
+export async function approve(id: number): Promise<PublishJob> {
+  await ensurePublishTable();
+  const { rows } = await pool.query(
+    `UPDATE social_publish_jobs
+        SET status = 'approved', approved_at = NOW(), updated_at = NOW(),
+            last_error = NULL
+      WHERE id = $1 AND status IN ('draft', 'rejected')
+      RETURNING ${JOB_COLUMNS}`,
+    [id]
+  );
+  if (rows.length === 0) {
+    throw new Error(`無法核准:job ${id} 不存在或狀態不為 draft/rejected`);
+  }
+  return rows[0] as PublishJob;
+}
+
+/**
+ * 退回草稿。只接受 draft / approved。
+ *
+ * reason 會寫進 last_error,方便人工知道為什麼被退回。
+ */
+export async function reject(id: number, reason?: string): Promise<PublishJob> {
+  await ensurePublishTable();
+  const { rows } = await pool.query(
+    `UPDATE social_publish_jobs
+        SET status = 'rejected', updated_at = NOW(),
+            last_error = $2,
+            retryable = FALSE
+      WHERE id = $1 AND status IN ('draft', 'approved')
+      RETURNING ${JOB_COLUMNS}`,
+    [id, reason ? reason.slice(0, 500) : null]
+  );
+  if (rows.length === 0) {
+    throw new Error(`無法退回:job ${id} 不存在或狀態不為 draft/approved`);
+  }
+  return rows[0] as PublishJob;
+}
+
+/** 列出佇列(可依狀態過濾)。 */
+export async function listJobs(
+  status?: PublishStatus,
+  limit = 100
+): Promise<PublishJob[]> {
+  await ensurePublishTable();
+  const capped = Math.min(Math.max(Number(limit) || 100, 1), 500);
+  const { rows } = status
+    ? await pool.query(
+        `SELECT ${JOB_COLUMNS} FROM social_publish_jobs
+          WHERE status = $1
+          ORDER BY created_at DESC
+          LIMIT $2`,
+        [status, capped]
+      )
+    : await pool.query(
+        `SELECT ${JOB_COLUMNS} FROM social_publish_jobs
+          ORDER BY created_at DESC
+          LIMIT $1`,
+        [capped]
+      );
+  return rows as PublishJob[];
+}
+
+/** 取單一 job。 */
+export async function getJob(id: number): Promise<PublishJob | null> {
+  await ensurePublishTable();
+  const { rows } = await pool.query(
+    `SELECT ${JOB_COLUMNS} FROM social_publish_jobs WHERE id = $1`,
+    [id]
+  );
+  return rows.length ? (rows[0] as PublishJob) : null;
+}
+
+/**
+ * 取件:approved → publishing。
+ *
+ * 只挑 status='approved' 且 attempts < max_attempts 的,
+ * 用 FOR UPDATE SKIP LOCKED 避免多個 dispatcher 同時取到同一筆。
+ *
+ * ⚠️ 這裡是整個系統最重要的一行 —— draft 不在 WHERE 條件內,
+ *    所以未經人工核准的內容絕不會被送出。
+ */
+export async function claimDue(limit = 5): Promise<PublishJob[]> {
+  await ensurePublishTable();
+  const capped = Math.min(Math.max(Number(limit) || 5, 1), 100);
+  const { rows } = await pool.query(
+    `UPDATE social_publish_jobs
+        SET status = 'publishing', attempts = attempts + 1, updated_at = NOW()
+      WHERE id IN (
+        SELECT id FROM social_publish_jobs
+         WHERE status = 'approved'
+           AND attempts < max_attempts
+         ORDER BY created_at
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED
+      )
+      RETURNING ${JOB_COLUMNS}`,
+    [capped]
+  );
+  return rows as PublishJob[];
+}
+
+/** 發布成功:記 content_id / permalink / 發布時間。 */
+export async function markPublished(
+  id: number,
+  contentId: string | null,
+  permalink: string | null
+): Promise<void> {
+  await ensurePublishTable();
+  await pool.query(
+    `UPDATE social_publish_jobs
+        SET status = 'published', content_id = $2, permalink = $3,
+            published_at = NOW(), updated_at = NOW(),
+            last_error = NULL, retryable = NULL
+      WHERE id = $1`,
+    [id, contentId, permalink]
+  );
+}
+
+/**
+ * 發布失敗。
+ *
+ * - 可重試 且 還沒達到重試上限 → 退回 'approved',等下次 dispatch 再取
+ * - 否則(不可重試 / 達上限)→ 'needs_review',交人工處理
+ */
+export async function markFailed(
+  id: number,
+  error: string,
+  retryable: boolean,
+  maxAttempts?: number
+): Promise<void> {
+  await ensurePublishTable();
+  await pool.query(
+    `UPDATE social_publish_jobs
+        SET status = CASE
+              WHEN $3 AND attempts < COALESCE($4, max_attempts) THEN 'approved'
+              ELSE 'needs_review'
+            END,
+            last_error = $2,
+            retryable = $3,
+            updated_at = NOW()
+      WHERE id = $1`,
+    [id, error.slice(0, 500), retryable, maxAttempts ?? null]
+  );
+}
+
+/** 直接標為需人工處理。 */
+export async function setNeedsReview(id: number, error: string): Promise<void> {
+  await ensurePublishTable();
+  await pool.query(
+    `UPDATE social_publish_jobs
+        SET status = 'needs_review', last_error = $2, updated_at = NOW()
+      WHERE id = $1`,
+    [id, error.slice(0, 500)]
+  );
+}
+
+/** 統計佇列數量(可依狀態)。 */
+export async function queueSize(status?: PublishStatus): Promise<number> {
+  await ensurePublishTable();
+  const { rows } = status
+    ? await pool.query(
+        `SELECT count(*)::int AS n FROM social_publish_jobs WHERE status = $1`,
+        [status]
+      )
+    : await pool.query(
+        `SELECT count(*)::int AS n FROM social_publish_jobs`
+      );
+  return rows[0].n as number;
+}
