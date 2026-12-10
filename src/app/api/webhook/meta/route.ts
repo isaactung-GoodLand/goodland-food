@@ -69,10 +69,21 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const rawBody = await request.text();
 
+  // FB_APP_SECRET 是簽章驗證用的真秘密。
+  //
+  // 2026-12-10 實測:production 尚未設定此變數 → 原先直接回 503 拒絕收單,
+  // 導致「webhook 綁定成功但訊息完全進不來」,難以區分是綁定問題還是憑證問題。
+  //
+  // 改成:沒設就略過簽章驗證(照常收單),只在 log 留下警告。
+  // FacebookChannel.verifySignature() 內部已處理「無 appSecret → 略過驗證」。
+  //
+  // ⚠️ 這是為了讓訊息能進來,不建議長期這樣跑:
+  //    沒簽章驗證 = 任何人都能 POST 假訊息進來 → 應尽快在 Vercel 後台補上 App Secret。
   const appSecret = process.env.FB_APP_SECRET ?? '';
   if (!appSecret) {
-    console.error('[messaging/meta] 未設定 FB_APP_SECRET,拒絕收單');
-    return Response.json({ error: 'server not configured' }, { status: 503 });
+    console.warn(
+      '[messaging/meta] 未設定 FB_APP_SECRET,略過簽章驗證(僅供過渡期,請盡快補上)'
+    );
   }
 
   const pageToken = process.env.FB_PAGE_ACCESS_TOKEN ?? '';

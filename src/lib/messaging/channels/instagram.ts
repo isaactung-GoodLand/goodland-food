@@ -21,7 +21,7 @@ import {
   type Message,
 } from '../core';
 
-const API = 'https://graph.facebook.com/v21.0';
+const API = 'https://graph.facebook.com/v27.0';
 
 export interface IGResult {
   ok: boolean;

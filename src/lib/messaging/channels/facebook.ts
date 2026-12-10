@@ -24,7 +24,7 @@ import {
   type Message,
 } from '../core';
 
-const API = 'https://graph.facebook.com/v21.0';
+const API = 'https://graph.facebook.com/v27.0';
 
 export interface FBResult {
   ok: boolean;
@@ -102,11 +102,14 @@ export class FacebookChannel {
     const sig =
       headers.get('x-hub-signature-256') ??
       headers.get('X-Hub-Signature-256');
-    if (!sig) return false;
+    // 沒設 app_secret → 略過簽章驗證(開發/過渡期模式)。
+    // 順序很重要:必須先判斷 appSecret,再判斷 sig 有沒有來,
+    // 否則「沒設 secret + 沒帶 header」會被誤判成簽章失敗。
     if (!this.appSecret) {
       console.warn('[messaging/fb] 未設定 app_secret,略過簽章驗證');
       return true;
     }
+    if (!sig) return false;
     const expect =
       'sha256=' +
       crypto.createHmac('sha256', this.appSecret).update(rawBody, 'utf8').digest('hex');
