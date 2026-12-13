@@ -13,9 +13,9 @@ export function BannerVideo() {
   if (dismissed) return null;
 
   return (
-    <div className="relative w-full bg-ink-900 overflow-hidden">
+    <div className="relative w-full bg-foreground overflow-hidden">
       <div className="container-x py-3">
-        <div className="relative aspect-[21/9] md:aspect-[24/9] rounded-2xl overflow-hidden bg-forest-900">
+        <div className="relative aspect-[21/9] md:aspect-[24/9] overflow-hidden rounded-2xl bg-primary">
           {playing ? (
             <iframe
               src={`https://www.youtube.com/embed/${VIDEO_ID}?autoplay=1&mute=1&loop=1&playlist=${VIDEO_ID}&rel=0&modestbranding=1`}
@@ -28,7 +28,7 @@ export function BannerVideo() {
             <button
               type="button"
               onClick={() => setPlaying(true)}
-              className="group absolute inset-0 w-full h-full flex items-center justify-center text-left"
+              className="group absolute inset-0 w-full h-full flex items-center justify-center text-left cursor-pointer"
               aria-label="播放品牌影片"
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -38,19 +38,20 @@ export function BannerVideo() {
                 className="absolute inset-0 w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
                 loading="eager"
               />
-              <div className="absolute inset-0 bg-gradient-to-t from-forest-900/80 via-forest-900/30 to-forest-900/40" />
+              {/* 裝飾性遮罩 — primitive 漸層,無 semantic 對應物 */}
+              <div className="absolute inset-0 bg-gradient-to-t from-primary/80 via-primary/30 to-primary/40" />
               <div className="relative z-10 flex items-center gap-4 px-6">
-                <div className="w-14 h-14 md:w-16 md:h-16 rounded-full bg-cream-50 text-forest-900 flex items-center justify-center shadow-2xl group-hover:scale-110 transition-transform">
+                <div className="w-14 h-14 md:w-16 md:h-16 rounded-full bg-foreground-inverted text-primary flex items-center justify-center shadow-lift group-hover:scale-110 transition-transform">
                   <Play size={22} fill="currentColor" />
                 </div>
-                <div className="text-cream-50 max-w-md">
-                  <p className="text-[10px] uppercase tracking-[0.25em] text-cream-100/80">
+                <div className="text-foreground-inverted max-w-md">
+                  <p className="text-[10px] uppercase tracking-[0.25em] text-foreground-inverted/80">
                     Brand Film · 品牌影片
                   </p>
                   <p className="mt-1 font-serif text-lg md:text-xl leading-snug">
                     錫蘭高山 · 濃醇香 · 三點三的底韻
                   </p>
-                  <p className="mt-1 text-xs text-cream-100/60">59 秒</p>
+                  <p className="mt-1 text-xs text-foreground-inverted/60">59 秒</p>
                 </div>
               </div>
             </button>
@@ -60,7 +61,7 @@ export function BannerVideo() {
           <button
             type="button"
             onClick={() => setDismissed(true)}
-            className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full bg-cream-50/90 hover:bg-cream-50 text-ink-900 flex items-center justify-center transition-colors"
+            className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full bg-surface hover:bg-surface-muted text-foreground flex items-center justify-center transition-colors cursor-pointer"
             aria-label="關閉影片"
           >
             <X size={16} />

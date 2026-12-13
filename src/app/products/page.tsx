@@ -6,6 +6,7 @@ import { Reveal } from "@/components/reveal";
 import { PageShell } from "@/components/page-shell";
 import { ArrowUpRight, Sparkles, Package, ShoppingBag } from "lucide-react";
 import type { Product } from "@/lib/adapters/types";
+import { deriveSpecs } from "@/lib/product-specs";
 
 export const metadata: Metadata = {
   title: "商品總覽 — 甘田 Goodland-food",
@@ -35,16 +36,20 @@ const PLATFORM_LABEL: Record<Product["platform"], string> = {
 };
 
 const PLATFORM_ACCENT: Record<Product["platform"], string> = {
-  shopee: "text-orange-600",
-  momo: "text-pink-600",
-  pchome: "text-blue-600",
-  yahoo: "text-purple-600",
-  coupang: "text-red-600",
-  line: "text-green-600",
-  iopenmall: "text-amber-600",
-  maiship: "text-sky-600",
-  native: "text-forest-700",
+  shopee: "text-category-1",
+  momo: "text-category-3",
+  pchome: "text-category-5",
+  yahoo: "text-category-7",
+  coupang: "text-category-2",
+  line: "text-category-6",
+  iopenmall: "text-category-4",
+  maiship: "text-category-8",
+  native: "text-primary",
 };
+
+/**
+ * 從商品名推導「規格要點」— 實作在 @/lib/product-specs(獨立模組,便于回歸測試)
+ */
 
 // 多平台連結:每個商品都附上 蝦皮 / 酷澎 / LINE 三家連結
 // LINE 商城 URL:之後拿到正式的商店 ID 改 GOODLAND_LINE_SHOP 即可
@@ -59,17 +64,14 @@ function getAlternatePlatforms(name: string) {
       name: "蝦皮" as const,
       url: `https://shopee.tw/search?keyword=${searchTerm}`,
       // 注意:這是 search 結果頁 — 真正的商品 URL 在 p.url(主連結)
-      accent: "text-orange-600",
     },
     {
       name: "酷澎" as const,
       url: `https://shop.tw.coupang.com/goodlandfood?search=${searchTerm}`,
-      accent: "text-red-600",
     },
     {
       name: "LINE" as const,
       url: `${GOODLAND_LINE_SHOP}search?q=${searchTerm}`,
-      accent: "text-green-600",
     },
   ]
 }
@@ -103,7 +105,7 @@ export default async function ProductsPage() {
         title={
           <>
             道地港式奶茶的<br />
-            <span className="italic text-forest-700">完整材料庫。</span>
+            <span className="italic text-primary">完整材料庫。</span>
           </>
         }
         subtitle="從三點三拼配茶、立陶宛淡奶、商用煮茶機,到煉奶杯杯。每一個都為了好喝的那杯。"
@@ -112,7 +114,7 @@ export default async function ProductsPage() {
       {/* Stats strip */}
       <section className="container-x -mt-10 mb-12 relative z-10">
         <Reveal>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
             {[
               { v: inStock.length, l: "現貨供應" },
               { v: products.length - inStock.length, l: "補貨中" },
@@ -121,10 +123,10 @@ export default async function ProductsPage() {
             ].map((s) => (
               <div
                 key={s.l}
-                className="rounded-2xl border border-ink-900/10 bg-cream-50 p-5 text-center"
+                className="rounded-2xl border border-border bg-surface p-5 text-center"
               >
-                <p className="font-serif text-3xl text-forest-700">{s.v}</p>
-                <p className="mt-1 text-xs uppercase tracking-wider text-ink-500">
+                <p className="font-serif text-3xl text-primary">{s.v}</p>
+                <p className="mt-1 text-xs uppercase tracking-wider text-foreground-muted">
                   {s.l}
                 </p>
               </div>
@@ -137,28 +139,29 @@ export default async function ProductsPage() {
       <section className="container-x pb-24">
         {inStock.length === 0 ? (
           <Reveal>
-            <div className="text-center py-20 border border-dashed border-ink-900/20 rounded-2xl">
-              <Package className="w-12 h-12 mx-auto text-ink-300 mb-4" />
-              <p className="text-ink-500">商品資料準備中,請稍後再來。</p>
+            <div className="rounded-2xl border border-dashed border-border-strong py-20 text-center">
+              <Package className="mx-auto mb-4 h-12 w-12 text-foreground-subtle" />
+              <p className="text-foreground-muted">商品資料準備中,請稍後再來。</p>
             </div>
           </Reveal>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
             {inStock.map((p, i) => {
               const alternates = getAlternatePlatforms(p.name)
+              const specs = deriveSpecs(p.name)
               return (
               <Reveal key={p.id} delay={i * 0.05}>
                 <div
-                  className="group relative rounded-2xl border border-ink-900/10 bg-white p-5 hover:border-forest-300 hover:shadow-xl hover:-translate-y-0.5 transition-all duration-300"
+                  className="group relative flex h-full flex-col rounded-2xl border border-border bg-surface p-5 transition-all duration-300 hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-lift focus-within:border-primary/40 focus-within:shadow-lift"
                   data-testid="product-card"
                   data-product-id={p.id}
                 >
-                  <div className="relative aspect-square bg-cream-100 rounded-xl overflow-hidden">
+                  <div className="relative aspect-square overflow-hidden rounded-xl bg-surface-muted">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
                       src={p.image}
                       alt={p.name}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                      className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
                       loading="lazy"
                     />
                     {/* 圖片層本身做成連結 — 點下去到主平台 */}
@@ -166,46 +169,72 @@ export default async function ProductsPage() {
                       href={p.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="absolute inset-0"
+                      className="absolute inset-0 cursor-pointer"
                       aria-label={`在 ${PLATFORM_LABEL[p.platform]} 查看 ${p.name}`}
                     />
-                    <div className="absolute top-3 right-3 px-3 py-1 bg-forest-700 text-cream-50 rounded-full text-xs flex items-center gap-1 z-10 pointer-events-none">
-                      <Sparkles className="w-3 h-3" />
+                    <div className="pointer-events-none absolute right-3 top-3 z-10 flex items-center gap-1 rounded-full bg-primary px-3 py-1 text-xs text-primary-foreground">
+                      <Sparkles className="h-3 w-3" />
                       現貨
                     </div>
                   </div>
 
-                  <div className="mt-5">
+                  <div className="mt-5 flex flex-1 flex-col">
                     <p
                       className={`text-[10px] uppercase tracking-[0.2em] font-medium ${PLATFORM_ACCENT[p.platform]}`}
                     >
                       {PLATFORM_LABEL[p.platform]} · 點擊看價
                     </p>
-                    <h3 className="mt-2 font-serif text-xl text-ink-900 leading-snug">
+                    <h3 className="mt-2 font-serif text-xl leading-snug text-foreground">
                       {p.name}
                     </h3>
-                    <div className="mt-3 flex items-center justify-between">
-                      {/* 平台選擇器 — hover 時浮出 */}
-                      <div className="opacity-0 group-hover:opacity-100 translate-y-1 group-hover:translate-y-0 transition-all duration-200">
-                        <div className="flex items-center gap-1 bg-cream-50 border border-ink-900/10 rounded-full px-2 py-1 shadow-sm">
-                          <span className="text-[10px] uppercase tracking-wider text-ink-500 pl-1">
-                            <ShoppingBag className="w-3 h-3 inline mr-0.5 -mt-0.5" />
-                            也可在
-                          </span>
-                          {alternates.map((alt) => (
-                            <a
-                              key={alt.name}
-                              href={alt.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className={`text-[11px] font-medium px-1.5 py-0.5 rounded-full hover:bg-cream-100 ${alt.accent}`}
-                            >
-                              {alt.name}
-                            </a>
-                          ))}
+
+                    {/* 規格要點 */}
+                    {specs.length > 0 && (
+                      <ul className="mt-4 flex flex-wrap gap-1.5">
+                        {specs.map((s) => (
+                          <li
+                            key={s}
+                            className="rounded-full border border-border bg-surface-muted px-2.5 py-0.5 text-[11px] text-foreground-muted"
+                          >
+                            {s}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <div className="mt-auto pt-5">
+                      <div className="flex items-center justify-between gap-3 border-t border-border pt-4">
+                        {/* 平台選擇器 — 桌面 hover/focus 浮出;觸控裝置永遠可見(無 hover) */}
+                        <div className="translate-y-0 opacity-100 transition-all duration-200 lg:translate-y-1 lg:opacity-0 lg:group-hover:translate-y-0 lg:group-hover:opacity-100 lg:group-focus-within:translate-y-0 lg:group-focus-within:opacity-100">
+                          <div className="flex items-center gap-1 rounded-full border border-border bg-surface px-2 py-1 shadow-soft">
+                            <span className="pl-1 text-[10px] uppercase tracking-wider text-foreground-muted">
+                              <ShoppingBag className="mr-0.5 -mt-0.5 inline h-3 w-3" />
+                              也可在
+                            </span>
+                            {alternates.map((alt) => (
+                              <a
+                                key={alt.name}
+                                href={alt.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="cursor-pointer rounded-full px-1.5 py-0.5 text-[11px] font-medium text-foreground-muted transition-colors duration-200 hover:bg-surface-muted hover:text-primary"
+                              >
+                                {alt.name}
+                              </a>
+                            ))}
+                          </div>
                         </div>
+                        <a
+                          href={p.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border-strong px-3.5 py-1.5 text-xs font-medium text-foreground transition-colors duration-200 hover:border-primary hover:bg-primary hover:text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
+                          aria-label={`在 ${PLATFORM_LABEL[p.platform]} 購買 ${p.name}`}
+                        >
+                          購買
+                          <ArrowUpRight className="h-3.5 w-3.5" />
+                        </a>
                       </div>
-                      <ArrowUpRight className="w-5 h-5 text-ink-400 group-hover:text-forest-600 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all shrink-0" />
                     </div>
                   </div>
                 </div>
@@ -219,16 +248,16 @@ export default async function ProductsPage() {
       {/* Bottom CTA */}
       <section className="container-x pb-24">
         <Reveal>
-          <div className="rounded-3xl bg-forest-700 text-cream-50 p-8 md:p-12 text-center">
-            <h2 className="font-serif text-2xl md:text-3xl text-balance">
+          <div className="rounded-3xl bg-primary p-8 text-center text-primary-foreground md:p-12">
+            <h2 className="font-serif text-2xl text-balance md:text-3xl">
               想要 <span className="italic">B2B 批價</span> 或客製化方案?
             </h2>
-            <p className="mt-3 text-cream-200/90 max-w-xl mx-auto">
+            <p className="mx-auto mt-3 max-w-xl text-primary-foreground/85">
               餐廳、連鎖茶飲、品牌聯名 — 我們有專人為您評估。
             </p>
             <a
               href="/contact"
-              className="mt-6 inline-flex items-center gap-2 px-6 py-3 bg-cream-50 text-ink-900 rounded-full font-medium hover:bg-cream-100 transition"
+              className="mt-6 inline-flex cursor-pointer items-center gap-2 rounded-full bg-primary-foreground px-6 py-3 font-medium text-primary transition-colors duration-200 hover:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-primary"
             >
               聯絡業務團隊 →
             </a>
@@ -236,5 +265,5 @@ export default async function ProductsPage() {
         </Reveal>
       </section>
     </>
-  );
+  )
 }

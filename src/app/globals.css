@@ -79,6 +79,29 @@
   --color-accent-foreground: #FFFFFF;
   --color-ring: var(--color-forest-500);
 
+  /* On-dark variants — 疊在深色影像/遮罩上的前景色 */
+  --color-accent-on-dark: var(--color-tea-300);
+  --color-foreground-on-dark: var(--color-cream-100);
+
+  /* Hero 影像遮罩漸層(深色壓暗,確保疊字可讀) */
+  --color-overlay-from: var(--color-forest-900);
+  --color-overlay-via: var(--color-forest-900);
+  --color-overlay-to: var(--color-ink-900);
+
+  /* ── Layer 2: CATEGORICAL (平台/通路標籤) ────────────────────────────
+     分類色不是狀態色 — 用於「這是不同通路/品項」的區辨,
+     不承載 success/error 語意。所有值在白底上對比度 ≥ 4.5:1 (WCAG AA)。
+     刻意沿用 forest/tea/ink 三條既有色階,不引入預設藍紫紅。 */
+  --color-category-1: var(--color-tea-600);
+  --color-category-2: var(--color-forest-600);
+  --color-category-3: var(--color-tea-700);
+  --color-category-4: var(--color-forest-700);
+  --color-category-5: var(--color-ink-600);
+  --color-category-6: var(--color-forest-500);
+  --color-category-7: var(--color-tea-500);
+  --color-category-8: var(--color-ink-500);
+  --color-category-9: var(--color-forest-800);
+
   /* ── Typography ──────────────────────────────────────────────────────── */
   --font-serif: 'Fraunces', 'Noto Serif TC', ui-serif, Georgia, serif;
   --font-sans: 'Inter', 'Noto Sans TC', ui-sans-serif, system-ui, sans-serif;

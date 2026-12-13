@@ -1,5 +1,16 @@
 import Link from "next/link";
-import { ArrowUpRight, Sparkles, Leaf, Coffee, Newspaper, Quote } from "lucide-react";
+import {
+  ArrowUpRight,
+  Sparkles,
+  Leaf,
+  Coffee,
+  Newspaper,
+  Quote,
+  Sprout,
+  Milk,
+  Timer,
+  Factory,
+} from "lucide-react";
 import { Reveal } from "@/components/reveal";
 import { KettleCarousel } from "@/components/hero/kettle-carousel";
 import { BannerVideo } from "@/components/hero/banner-video";
@@ -29,16 +40,19 @@ const PLATFORM_LABEL: Record<Product["platform"], string> = {
   native: "甘田直營",
 };
 
+// 平台標籤配色 — 用 categorical token 區辨通路,保留原本各平台可辨識度
+// (原本是 Tailwind 預設色 orange/pink/blue/red/green…;改用品牌色階分類色)
+// 甘田直營 = primary(品牌主色),其餘依通路指派 category-N
 const PLATFORM_ACCENT: Record<Product["platform"], string> = {
-  shopee: "text-orange-600 bg-orange-50 border-orange-200",
-  momo: "text-pink-600 bg-pink-50 border-pink-200",
-  pchome: "text-blue-600 bg-blue-50 border-blue-200",
-  yahoo: "text-purple-600 bg-purple-50 border-purple-200",
-  coupang: "text-red-600 bg-red-50 border-red-200",
-  line: "text-green-600 bg-green-50 border-green-200",
-  iopenmall: "text-amber-600 bg-amber-50 border-amber-200",
-  maiship: "text-sky-600 bg-sky-50 border-sky-200",
-  native: "text-forest-700 bg-forest-50 border-forest-300",
+  shopee: "border-category-1/40 bg-category-1/10 text-category-1",
+  momo: "border-category-3/40 bg-category-3/10 text-category-3",
+  pchome: "border-category-5/40 bg-category-5/10 text-category-5",
+  yahoo: "border-category-7/40 bg-category-7/10 text-category-7",
+  coupang: "border-category-2/40 bg-category-2/10 text-category-2",
+  line: "border-category-6/40 bg-category-6/10 text-category-6",
+  iopenmall: "border-category-4/40 bg-category-4/10 text-category-4",
+  maiship: "border-category-8/40 bg-category-8/10 text-category-8",
+  native: "border-primary/30 bg-primary/10 text-primary",
 };
 
 export default async function Home() {
@@ -55,49 +69,70 @@ export default async function Home() {
       <JsonLd data={jsonLd} />
 
       {/* ───────────────────────── HERO ───────────────────────── */}
-      <section className="relative pt-12 pb-24 grain overflow-hidden">
+      <section className="relative bg-background pt-10 pb-24 grain overflow-hidden">
         {/* Banner Video — 在輪播圖上方 */}
         <BannerVideo />
         <div className="container-x relative z-10">
+          {/* eyebrow */}
           <Reveal>
-            <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-forest-50 border border-forest-300 text-forest-700 text-xs uppercase tracking-[0.2em]">
-              <span className="w-1.5 h-1.5 rounded-full bg-forest-500 pulse-dot" />
+            <div className="inline-flex items-center gap-2.5 rounded-full border border-primary/25 bg-primary/10 px-4 py-1.5 text-xs uppercase tracking-[0.2em] text-primary">
+              <span className="h-1.5 w-1.5 rounded-full bg-accent" />
               食品科技 · Food Innovation Co.
             </div>
           </Reveal>
 
-          <div className="mt-10 grid lg:grid-cols-12 gap-10 items-end">
+          <div className="mt-10 grid gap-12 lg:grid-cols-12 lg:items-end">
             <div className="lg:col-span-7">
+              {/* headline */}
               <Reveal delay={0.1}>
-                <h1 className="font-serif font-light text-[clamp(2.5rem,6vw,5rem)] leading-[1.02] tracking-tight text-balance">
+                <h1 className="font-serif font-light text-[clamp(2.5rem,6vw,5rem)] leading-[1.02] tracking-tight text-balance text-foreground">
                   港式茶飲的<br />
-                  <span className="italic text-forest-700">下一個時代。</span>
+                  <span className="italic text-primary">下一個時代。</span>
                 </h1>
               </Reveal>
 
+              {/* subcopy */}
               <Reveal delay={0.2}>
-                <p className="mt-7 max-w-xl text-base md:text-lg text-ink-700 leading-relaxed">
+                <p className="mt-7 max-w-xl text-base leading-relaxed text-foreground-muted md:text-lg">
                   甘田食品科技 — 從三點三的拼配茶、立陶宛的港式淡奶,
                   到全球首創快速煮茶機,讓道地的港式奶茶變得簡單、規模化、可複製。
                 </p>
               </Reveal>
 
+              {/* CTA */}
               <Reveal delay={0.3}>
                 <div className="mt-8 flex flex-wrap items-center gap-3">
                   <Link
                     href="/machine"
-                    className="group inline-flex items-center gap-2 px-6 py-3.5 bg-ink-900 text-cream-50 rounded-full font-medium hover:bg-forest-700 transition-colors"
+                    className="group inline-flex cursor-pointer items-center gap-2 rounded-full bg-primary px-6 py-3.5 font-medium text-primary-foreground transition-colors duration-200 hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                   >
                     探索煮茶機
-                    <ArrowUpRight size={18} className="transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+                    <ArrowUpRight size={18} className="transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
                   </Link>
                   <Link
                     href="/three-thirty"
-                    className="inline-flex items-center gap-2 px-6 py-3.5 border border-ink-900/20 rounded-full font-medium hover:bg-ink-900 hover:text-cream-50 transition-colors"
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-border-strong px-6 py-3.5 font-medium text-foreground transition-colors duration-200 hover:border-foreground hover:bg-foreground hover:text-foreground-inverted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                   >
                     三點三食材系列
                   </Link>
                 </div>
+              </Reveal>
+
+              {/* trust evidence — 供應鏈事實 */}
+              <Reveal delay={0.35}>
+                <ul className="mt-9 flex flex-wrap items-center gap-x-6 gap-y-3 text-sm text-foreground-muted">
+                  {[
+                    { icon: Sprout, label: "斯里蘭卡拼配茶" },
+                    { icon: Milk, label: "立陶宛小農淡奶" },
+                    { icon: Timer, label: "全球首創煮茶機" },
+                    { icon: Factory, label: "2017 創立至今" },
+                  ].map((t) => (
+                    <li key={t.label} className="inline-flex items-center gap-2">
+                      <t.icon size={16} className="shrink-0 text-accent" aria-hidden="true" />
+                      <span>{t.label}</span>
+                    </li>
+                  ))}
+                </ul>
               </Reveal>
             </div>
 
@@ -108,8 +143,9 @@ export default async function Home() {
             </div>
           </div>
 
+          {/* stats strip */}
           <Reveal delay={0.4}>
-            <div className="mt-20 grid grid-cols-2 md:grid-cols-4 gap-8 pt-10 border-t border-ink-900/10">
+            <dl className="mt-20 grid grid-cols-2 gap-8 border-t border-border pt-10 md:grid-cols-4">
               {[
                 { k: "2017", v: "創立年份" },
                 { k: "8 min", v: "煮茶時間" },
@@ -117,10 +153,30 @@ export default async function Home() {
                 { k: "10+", v: "媒體報導" },
               ].map((s) => (
                 <div key={s.k}>
-                  <div className="font-serif text-4xl md:text-5xl text-forest-700">{s.k}</div>
-                  <div className="text-xs uppercase tracking-[0.2em] text-ink-500 mt-2">{s.v}</div>
+                  <dt className="sr-only">{s.v}</dt>
+                  <dd className="font-serif text-4xl text-primary md:text-5xl">{s.k}</dd>
+                  <dd className="mt-2 text-xs uppercase tracking-[0.2em] text-foreground-muted">{s.v}</dd>
                 </div>
               ))}
+            </dl>
+          </Reveal>
+
+          {/* media trust badges */}
+          <Reveal delay={0.45}>
+            <div className="mt-12 flex flex-wrap items-center gap-3 border-t border-border pt-10">
+              <span className="text-xs uppercase tracking-[0.2em] text-foreground-subtle">
+                Media
+              </span>
+              {["香港經濟日報 HKET", "自由時報 LTN", "TVBS", "Focus Taiwan", "SFF 食品展"].map(
+                (m) => (
+                  <span
+                    key={m}
+                    className="rounded-full border border-border bg-surface px-3.5 py-1.5 text-xs text-foreground-muted transition-colors duration-200 hover:border-primary/40 hover:text-primary"
+                  >
+                    {m}
+                  </span>
+                ),
+              )}
             </div>
           </Reveal>
         </div>
@@ -161,47 +217,51 @@ export default async function Home() {
       <section className="py-24">
         <div className="container-x">
           <Reveal>
-            <div className="flex items-end justify-between mb-16 gap-8 flex-wrap">
+            <div className="mb-16 flex flex-wrap items-end justify-between gap-8">
               <div>
-                <div className="text-xs uppercase tracking-[0.25em] text-forest-700 font-medium">
+                <div className="text-xs uppercase tracking-[0.25em] text-primary font-medium">
                   Product Lines
                 </div>
-                <h2 className="mt-4 font-serif text-4xl md:text-5xl font-light leading-tight">
+                <h2 className="mt-4 font-serif text-4xl font-light leading-tight text-foreground md:text-5xl">
                   兩條產品線,<br />
-                  <span className="italic text-forest-700">一份初心。</span>
+                  <span className="italic text-primary">一份初心。</span>
                 </h2>
               </div>
-              <p className="max-w-sm text-ink-700">
+              <p className="max-w-sm text-foreground-muted">
                 從硬體設備到配方食材,我們把港式奶茶標準化。
               </p>
             </div>
           </Reveal>
 
-          <div className="grid lg:grid-cols-2 gap-6">
+          <div className="grid gap-6 lg:grid-cols-2">
             <Reveal>
-              <Link href="/machine" className="group block relative aspect-[4/3] overflow-hidden rounded-[2rem] bg-forest-900 text-cream-50 p-10 transition-transform hover:-translate-y-1">
+              <Link
+                href="/machine"
+                className="group relative block aspect-[4/3] cursor-pointer overflow-hidden rounded-[2rem] bg-surface p-10 transition-transform duration-300 hover:-translate-y-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+              >
                 {/* 煮茶機產品照 — 背景圖,加暗化遮罩保留文字可讀性 */}
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src="/products/tea-machine-1.jpg"
                   alt="快速煮茶機"
-                  className="absolute inset-0 w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
+                  className="absolute inset-0 h-full w-full object-cover transition-transform duration-700 group-hover:scale-105"
                   loading="lazy"
                 />
-                <div className="absolute inset-0 bg-gradient-to-br from-forest-900/85 via-forest-900/70 to-ink-900/85" />
+                {/* 裝飾性遮罩 — 影像疊字可讀性用的深色漸層 */}
+                <div className="absolute inset-0 bg-gradient-to-br from-overlay-from/85 via-overlay-via/70 to-overlay-to/85" />
                 <div className="absolute inset-0 opacity-20 grain" />
-                <div className="relative h-full flex flex-col justify-between z-10">
+                <div className="relative z-10 flex h-full flex-col justify-between">
                   <div className="flex items-start justify-between">
-                    <Coffee size={32} className="text-forest-300" />
-                    <ArrowUpRight size={24} className="transition-transform group-hover:translate-x-1 group-hover:-translate-y-1" />
+                    <Coffee size={32} className="text-accent-on-dark" />
+                    <ArrowUpRight size={24} className="transition-transform group-hover:-translate-y-1 group-hover:translate-x-1" />
                   </div>
                   <div>
-                    <div className="text-xs uppercase tracking-[0.25em] text-forest-300 mb-3">Hardware · 01</div>
+                    <div className="mb-3 text-xs uppercase tracking-[0.25em] text-accent-on-dark">Hardware · 01</div>
                     <h3 className="font-serif text-4xl font-light leading-tight">
                       快速煮茶機<br />
                       <span className="italic">8 分鐘一壼。</span>
                     </h3>
-                    <p className="mt-4 text-cream-100/70 text-sm max-w-sm">
+                    <p className="mt-4 max-w-sm text-sm text-foreground-on-dark/70">
                       上煮下保溫 · 一次兩壼 · 高腳出茶 — 全球首創,專為港式奶茶量身設計。
                     </p>
                   </div>
@@ -210,20 +270,23 @@ export default async function Home() {
             </Reveal>
 
             <Reveal delay={0.1}>
-              <Link href="/three-thirty" className="group block relative aspect-[4/3] overflow-hidden rounded-[2rem] bg-cream-100 p-10 transition-transform hover:-translate-y-1 border border-ink-900/10">
-                <div className="absolute inset-0 bg-gradient-to-br from-cream-100 to-cream-200" />
-                <div className="relative h-full flex flex-col justify-between">
+              <Link
+                href="/three-thirty"
+                className="group relative block aspect-[4/3] cursor-pointer overflow-hidden rounded-[2rem] border border-border bg-surface p-10 transition-transform duration-300 hover:-translate-y-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+              >
+                <div className="absolute inset-0 bg-gradient-to-br from-surface-muted to-surface-sunken" />
+                <div className="relative flex h-full flex-col justify-between">
                   <div className="flex items-start justify-between">
-                    <Leaf size={32} className="text-forest-700" />
-                    <ArrowUpRight size={24} className="text-ink-700 transition-transform group-hover:translate-x-1 group-hover:-translate-y-1" />
+                    <Leaf size={32} className="text-primary" />
+                    <ArrowUpRight size={24} className="text-foreground-muted transition-transform group-hover:-translate-y-1 group-hover:translate-x-1" />
                   </div>
                   <div>
-                    <div className="text-xs uppercase tracking-[0.25em] text-forest-700 mb-3">Ingredients · 02</div>
-                    <h3 className="font-serif text-4xl font-light leading-tight text-ink-900">
+                    <div className="mb-3 text-xs uppercase tracking-[0.25em] text-primary">Ingredients · 02</div>
+                    <h3 className="font-serif text-4xl font-light leading-tight text-foreground">
                       三點三<br />
-                      <span className="italic text-forest-700">食材 × 茶飲。</span>
+                      <span className="italic text-primary">食材 × 茶飲。</span>
                     </h3>
-                    <p className="mt-4 text-ink-700 text-sm max-w-sm">
+                    <p className="mt-4 max-w-sm text-sm text-foreground-muted">
                       斯里蘭卡拼配茶 · 立陶宛烘焙用淡奶 · 即沖即飲茶系列 — 在家、在店,都好喝。
                     </p>
                   </div>
@@ -236,47 +299,47 @@ export default async function Home() {
 
       {/* ───────────────── FEATURED PRODUCTS ───────────────── */}
       {featuredProducts.length > 0 && (
-        <section className="py-32 grain">
+        <section className="py-32 grain bg-background">
           <div className="container-x">
             <Reveal>
-              <div className="flex items-end justify-between mb-12 gap-8 flex-wrap">
+              <div className="mb-12 flex flex-wrap items-end justify-between gap-8">
                 <div>
-                  <div className="text-xs uppercase tracking-[0.25em] text-forest-700 font-medium flex items-center gap-2">
+                  <div className="flex items-center gap-2 text-xs uppercase tracking-[0.25em] text-primary font-medium">
                     <Coffee size={14} /> Featured Products
                   </div>
-                  <h2 className="mt-4 font-serif text-4xl md:text-5xl font-light leading-tight">
+                  <h2 className="mt-4 font-serif text-4xl font-light leading-tight text-foreground md:text-5xl">
                     拿起杯,
-                    <span className="italic text-forest-700">馬上就有。</span>
+                    <span className="italic text-primary">馬上就有。</span>
                   </h2>
                 </div>
                 <Link
                   href="/products"
-                  className="text-ink-700 hover:text-forest-700 text-sm font-medium border-b border-ink-900/20 pb-0.5"
+                  className="cursor-pointer border-b border-border-strong pb-0.5 text-sm font-medium text-foreground-muted transition-colors duration-200 hover:border-primary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                 >
                   看全部商品 →
                 </Link>
               </div>
             </Reveal>
 
-            <div className="grid md:grid-cols-3 gap-6">
+            <div className="grid gap-6 md:grid-cols-3">
               {featuredProducts.map((p, i) => (
                 <Reveal key={p.id} delay={i * 0.05}>
                   <Link
                     href={p.url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="group block rounded-2xl border border-ink-900/10 bg-cream-50 hover:border-forest-300 hover:shadow-xl hover:-translate-y-0.5 transition-all duration-300 overflow-hidden"
+                    className="group block cursor-pointer overflow-hidden rounded-2xl border border-border bg-surface transition-all duration-300 hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-lift focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                   >
-                    <div className="relative aspect-[4/3] bg-cream-100 overflow-hidden">
+                    <div className="relative aspect-[4/3] overflow-hidden bg-surface-muted">
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img
                         src={p.image}
                         alt={p.name}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                        className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
                         loading="lazy"
                       />
                       {p.inStock === false && (
-                        <div className="absolute top-3 right-3 px-3 py-1 bg-cream-50/90 backdrop-blur rounded-full text-xs text-ink-700 border border-ink-900/10">
+                        <div className="absolute right-3 top-3 rounded-full border border-border bg-surface/90 px-3 py-1 text-xs text-foreground-muted backdrop-blur">
                           補貨中
                         </div>
                       )}
@@ -284,20 +347,20 @@ export default async function Home() {
 
                     <div className="p-5">
                       <span
-                        className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] uppercase tracking-wider font-medium border ${PLATFORM_ACCENT[p.platform]}`}
+                        className={`inline-block rounded-full border px-2.5 py-0.5 text-[10px] uppercase tracking-wider font-medium ${PLATFORM_ACCENT[p.platform]}`}
                       >
                         {PLATFORM_LABEL[p.platform]}
                       </span>
-                      <h3 className="mt-3 font-serif text-xl leading-snug text-ink-900">
+                      <h3 className="mt-3 font-serif text-xl leading-snug text-foreground">
                         {p.name}
                       </h3>
                       <div className="mt-3 flex items-center justify-between">
-                        <p className="font-serif text-2xl text-ink-900">
+                        <p className="font-serif text-2xl text-foreground">
                           NT$ {p.price.toLocaleString()}
                         </p>
                         <ArrowUpRight
                           size={18}
-                          className="text-ink-400 group-hover:text-forest-600 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all"
+                          className="text-foreground-subtle transition-all group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-primary"
                         />
                       </div>
                     </div>

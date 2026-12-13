@@ -47,7 +47,7 @@ export function KettleCarousel() {
 
   return (
     <div
-      className="relative aspect-[4/5] rounded-[2rem] bg-gradient-to-br from-forest-700 via-forest-900 to-ink-900 overflow-hidden"
+      className="relative aspect-[4/5] overflow-hidden rounded-[2rem] bg-gradient-to-br from-primary via-primary-hover to-foreground"
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => {
         setPaused(false);
@@ -75,15 +75,15 @@ export function KettleCarousel() {
       ))}
 
       {/* 暗化遮罩 + 底部文字 */}
-      <div className="absolute inset-0 bg-gradient-to-t from-forest-900/85 via-forest-900/40 to-transparent z-20 pointer-events-none" />
-      <div className="absolute bottom-6 left-6 right-6 flex items-end justify-between text-cream-50 z-30">
+      <div className="absolute inset-0 bg-gradient-to-t from-foreground/85 via-foreground/40 to-transparent z-20 pointer-events-none" />
+      <div className="absolute bottom-6 left-6 right-6 flex items-end justify-between text-foreground-inverted z-30">
         <div>
-          <div className="text-xs uppercase tracking-[0.25em] text-cream-100/70">
+          <div className="text-xs uppercase tracking-[0.25em] text-foreground-inverted/70">
             The Kettle
           </div>
           <div className="font-serif text-xl mt-0.5">快速煮茶機 · 2024</div>
         </div>
-        <span className="text-xs px-2.5 py-1 rounded-full bg-cream-50/15 backdrop-blur-sm border border-cream-50/20">
+        <span className="text-xs px-2.5 py-1 rounded-full bg-foreground-inverted/15 backdrop-blur-sm border border-foreground-inverted/20">
           8 min
         </span>
       </div>
@@ -94,18 +94,18 @@ export function KettleCarousel() {
           <button
             key={i}
             onClick={() => goTo(i)}
-            className="group relative h-1 rounded-full bg-cream-50/30 hover:bg-cream-50/50 transition-colors"
+            className="group relative h-1 rounded-full bg-foreground-inverted/30 hover:bg-foreground-inverted/50 transition-colors cursor-pointer"
             style={{ width: i === idx ? 28 : 12 }}
             aria-label={`第 ${i + 1} 張`}
           >
             {i === idx && !paused && (
               <span
-                className="absolute inset-y-0 left-0 rounded-full bg-cream-50"
+                className="absolute inset-y-0 left-0 rounded-full bg-foreground-inverted"
                 style={{ width: `${progress}%` }}
               />
             )}
             {i === idx && paused && (
-              <span className="absolute inset-y-0 left-0 right-0 rounded-full bg-cream-50/80" />
+              <span className="absolute inset-y-0 left-0 right-0 rounded-full bg-foreground-inverted/80" />
             )}
           </button>
         ))}
