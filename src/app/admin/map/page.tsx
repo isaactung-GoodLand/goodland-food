@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { TW_VIEW_BOX, TW_COUNTIES } from '@/lib/tw-map-paths';
 import { townsOfCounty, countyTownsBBox } from '@/lib/town-county-mapping';
+import { MAP_HEAT_RAMP, MAP_LABEL, MAP_NO_DATA } from '@/lib/design-tokens';
 
 interface DistrictNode {
   name: string;
@@ -92,17 +93,10 @@ const FILTERS: Record<FilterType, { label: string; params: string }> = {
 const OFFSHORE = ['澎湖縣', '金門縣', '連江縣'];
 
 function colorFor(val: number, max: number): string {
-  if (val <= 0) return '#E8E4DA';
+  if (val <= 0) return MAP_NO_DATA;
   const t = Math.min(1, val / max);
   // cream → forest green 漸層 (品牌色系)
-  const stops: Array<[number, number, number]> = [
-    [232, 228, 218],
-    [200, 214, 196],
-    [150, 180, 152],
-    [96, 140, 104],
-    [52, 105, 68],
-    [30, 78, 48],
-  ];
+  const stops = MAP_HEAT_RAMP;
   const pos = t * (stops.length - 1);
   const i = Math.min(stops.length - 2, Math.floor(pos));
   const f = pos - i;
@@ -206,7 +200,7 @@ function resolveLabelPositions(
  * 視覺上字變成「深字鑲在亮框中」, 亮框提供輪廓, 深字在框內對比 ~13:1。
  */
 function labelStyle(_bg: string): { fill: string; stroke: string } {
-  return { fill: '#16351F', stroke: '#FBF8F3' };
+  return { fill: MAP_LABEL.fill, stroke: MAP_LABEL.stroke };
 }
 
 function StatCard({ label, value, sub }: { label: string; value: string | number; sub?: string }) {
@@ -608,7 +602,7 @@ export default function MapDashboardPage() {
                           <path
                             d={town.path}
                             fill={colorFor(n, maxTown)}
-                            stroke="#FBF8F3"
+                            stroke={MAP_LABEL.stroke}
                             strokeWidth={1.3}
                             className="cursor-pointer hover:opacity-80 transition-opacity"
                             onMouseMove={(e) => {
@@ -665,7 +659,7 @@ export default function MapDashboardPage() {
                           <path
                             d={county.path}
                             fill={colorFor(n, maxCounty)}
-                            stroke="#FBF8F3"
+                            stroke={MAP_LABEL.stroke}
                             strokeWidth={1}
                             className="cursor-pointer hover:opacity-80 transition-opacity"
                             onClick={() => setSelectedCounty(county.name)}
@@ -736,7 +730,7 @@ export default function MapDashboardPage() {
                               <path
                                 d={c.path}
                                 fill={colorFor(n, maxCounty)}
-                                stroke="#FBF8F3"
+                                stroke={MAP_LABEL.stroke}
                                 strokeWidth={1}
                                 className="cursor-pointer hover:opacity-80 transition-opacity"
                                 onClick={() => setSelectedCounty(c.name)}
@@ -790,7 +784,7 @@ export default function MapDashboardPage() {
                               <path
                                 d={c.path}
                                 fill={colorFor(n, maxCounty)}
-                                stroke="#FBF8F3"
+                                stroke={MAP_LABEL.stroke}
                                 strokeWidth={1}
                                 className="cursor-pointer hover:opacity-80 transition-opacity"
                                 onClick={() => setSelectedCounty(c.name)}

@@ -1,44 +1,116 @@
 @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,400;9..144,500;9..144,600;9..144,700&family=Inter:wght@300;400;500;600;700&family=Noto+Serif+TC:wght@300;400;500;600;700&display=swap');
 @import "tailwindcss";
 
+/* ============================================================================
+   Goodland Food Tech — Design Tokens
+   Layer 1: PRIMITIVES  — raw palette (cream / ink / forest / tea)
+   Layer 2: SEMANTIC    — role-based aliases (bg / fg / border / accent …)
+   Style: Nature Distilled — muted earthy, warm, handmade, artisan quality.
+   Rule: components consume SEMANTIC tokens only; primitives change rarely.
+   ========================================================================== */
+
 @theme {
-  /* Brand colors — modern food-tech, warm cream + forest green */
+  /* ── Layer 1: PRIMITIVES ─────────────────────────────────────────────── */
+
+  /* Cream — warm paper base */
   --color-cream-50: #FBF8F3;
   --color-cream-100: #F5EFE5;
   --color-cream-200: #EAE0CE;
+  --color-cream-300: #DDD0BA;
 
-  --color-ink-900: #0F1A14;     /* near-black green */
-  --color-ink-700: #2A3A30;
+  /* Ink — near-black green text ramp */
+  --color-ink-50: #F2F4F3;
+  --color-ink-100: #E3E7E4;
+  --color-ink-200: #C6CEC9;
+  --color-ink-300: #9BA9A1;
+  --color-ink-400: #74857B;
   --color-ink-500: #5A6B5F;
+  --color-ink-600: #465549;
+  --color-ink-700: #2A3A30;
+  --color-ink-800: #1E2B23;
+  --color-ink-900: #0F1A14;
 
+  /* Forest — brand primary */
   --color-forest-50: #EEF5EE;
-  --color-forest-300: #B7CFB0;
+  --color-forest-100: #DFEADF;
+  --color-forest-200: #B7CFB0;
+  --color-forest-300: #9CBC94;
+  --color-forest-400: #6E9A69;
   --color-forest-500: #4F7A4A;   /* primary accent */
   --color-forest-600: #3F6339;
   --color-forest-700: #2F4D2B;
+  --color-forest-800: #243D21;
   --color-forest-900: #1A2E18;
 
-  --color-tea-300: #C9A66B;      /* warm tea-cup accent */
+  /* Tea — warm cup accent */
+  --color-tea-100: #F3E9D5;
+  --color-tea-200: #E7D5AC;
+  --color-tea-300: #C9A66B;
+  --color-tea-400: #A98750;
   --color-tea-500: #8C6A3A;
+  --color-tea-600: #6E5230;
+  --color-tea-700: #523D24;
 
-  /* Typography */
+  /* Status — reserved for state, never decoration */
+  --color-danger-500: #C0392B;
+  --color-danger-100: #F8E4E1;
+  --color-success-500: #2E7D52;
+  --color-success-100: #DFF0E5;
+  --color-warning-500: #B4762A;
+  --color-warning-100: #F8ECD8;
+  --color-info-500: #3B6EA5;
+  --color-info-100: #E1ECF6;
+
+  /* ── Layer 2: SEMANTIC ───────────────────────────────────────────────── */
+  --color-background: var(--color-cream-50);
+  --color-surface: #FFFFFF;
+  --color-surface-muted: var(--color-cream-100);
+  --color-surface-sunken: var(--color-cream-200);
+  --color-foreground: var(--color-ink-900);
+  --color-foreground-muted: var(--color-ink-500);
+  --color-foreground-subtle: var(--color-ink-400);
+  --color-foreground-inverted: var(--color-cream-50);
+  --color-border: var(--color-cream-200);
+  --color-border-strong: var(--color-ink-200);
+  --color-primary: var(--color-forest-600);
+  --color-primary-hover: var(--color-forest-700);
+  --color-primary-foreground: #FFFFFF;
+  --color-accent: var(--color-tea-500);
+  --color-accent-foreground: #FFFFFF;
+  --color-ring: var(--color-forest-500);
+
+  /* ── Typography ──────────────────────────────────────────────────────── */
   --font-serif: 'Fraunces', 'Noto Serif TC', ui-serif, Georgia, serif;
   --font-sans: 'Inter', 'Noto Sans TC', ui-sans-serif, system-ui, sans-serif;
   --font-tc: 'Noto Serif TC', 'Fraunces', serif;
 
-  /* Radii */
+  /* ── Radii ───────────────────────────────────────────────────────────── */
   --radius-sm: 0.5rem;
   --radius-md: 0.875rem;
   --radius-lg: 1.5rem;
   --radius-xl: 2rem;
+
+  /* ── Shadows — soft natural, never harsh ─────────────────────────────── */
+  --shadow-soft: 0 1px 2px rgba(15, 26, 20, 0.04);
+  --shadow-card: 0 4px 16px rgba(15, 26, 20, 0.06);
+  --shadow-lift: 0 12px 32px rgba(15, 26, 20, 0.10);
+  --shadow-inset: inset 0 1px 0 rgba(255, 255, 255, 0.6);
+
+  /* ── Motion ──────────────────────────────────────────────────────────── */
+  --ease-out-soft: cubic-bezier(0.16, 1, 0.3, 1);
+  --duration-fast: 150ms;
+  --duration-base: 250ms;
+  --duration-slow: 400ms;
 }
 
-/* Base typography */
+/* ============================================================================
+   Base
+   ========================================================================== */
 html { scroll-behavior: smooth; }
 
 body {
-  background: var(--color-cream-50);
-  color: var(--color-ink-900);
+  background: var(--color-background);
+  color: var(--color-foreground);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
@@ -49,10 +121,11 @@ h1, h2, h3, h4, .font-serif {
   letter-spacing: -0.02em;
 }
 
-/* Selection */
-::selection { background: var(--color-forest-500); color: white; }
+::selection { background: var(--color-primary); color: var(--color-primary-foreground); }
 
-/* Utility helpers */
+/* ============================================================================
+   Utility helpers
+   ========================================================================== */
 .container-x {
   @apply mx-auto px-6 md:px-10 lg:px-16 max-w-7xl;
 }
@@ -73,11 +146,13 @@ h1, h2, h3, h4, .font-serif {
 /* Hairline */
 .hairline {
   height: 1px;
-  background: linear-gradient(90deg, transparent, var(--color-ink-900) 50%, transparent);
+  background: linear-gradient(90deg, transparent, var(--color-foreground) 50%, transparent);
   opacity: 0.15;
 }
 
-/* Animation: fade-up on scroll */
+/* ============================================================================
+   Animation
+   ========================================================================== */
 @keyframes fade-up {
   from { opacity: 0; transform: translateY(24px); }
   to { opacity: 1; transform: translateY(0); }
@@ -96,6 +171,7 @@ h1, h2, h3, h4, .font-serif {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.4; }
 }
+
 @layer base {
   input[type="text"], input[type="email"], select, textarea {
     @apply transition-all duration-200 bg-transparent;
@@ -103,4 +179,18 @@ h1, h2, h3, h4, .font-serif {
   input[type="text"]:focus, input[type="email"]:focus, select:focus, textarea:focus {
     @apply ring-2 ring-forest-500/30 bg-cream-50;
   }
+}
+
+/* ============================================================================
+   Reduced motion — respect user preference, render final state
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .reveal { opacity: 1; transform: none; }
 }

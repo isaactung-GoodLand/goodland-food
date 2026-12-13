@@ -3,6 +3,8 @@
 //
 // 注: "city" 欄位值在 DB 裡是中文縣市名 (例如 "台北市"), 直接用 string match。
 
+import { STATUS } from '@/lib/design-tokens';
+
 export const REGIONS = {
   north: {
     label: '北部',
@@ -43,10 +45,15 @@ export const CONTACT_STATUS_LABELS: Record<typeof CONTACT_STATUSES[number], stri
   converted: '轉合作',
   suspended: '暫停追蹤',
 };
+/**
+ * Status colors — semantic, not decorative.
+ * Mapped from design tokens so the dashboard palette stays consistent
+ * with the rest of the system (see src/lib/design-tokens.ts).
+ */
 export const CONTACT_STATUS_COLORS: Record<typeof CONTACT_STATUSES[number], string> = {
-  pending: '#9ca3af',
-  contacted: '#3b82f6',
-  rejected: '#ef4444',
-  converted: '#10b981',
-  suspended: '#f59e0b',
+  pending: STATUS.neutral,
+  contacted: STATUS.info,
+  rejected: STATUS.danger,
+  converted: STATUS.success,
+  suspended: STATUS.warning,
 };

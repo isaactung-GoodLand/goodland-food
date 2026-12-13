@@ -1,0 +1,104 @@
+/* Goodland Food Tech — Design Tokens
+ * Generated from tokens.json (W3C DTCG). Canonical source: src/app/globals.css
+ * This file is the standalone/runtime view of the same values — keep in sync.
+ */
+
+/* === PRIMITIVES === */
+:root {
+  --color-cream-50: #FBF8F3;
+  --color-cream-100: #F5EFE5;
+  --color-cream-200: #EAE0CE;
+  --color-cream-300: #DDD0BA;
+
+  --color-ink-50: #F2F4F3;
+  --color-ink-100: #E3E7E4;
+  --color-ink-200: #C6CEC9;
+  --color-ink-300: #9BA9A1;
+  --color-ink-400: #74857B;
+  --color-ink-500: #5A6B5F;
+  --color-ink-600: #465549;
+  --color-ink-700: #2A3A30;
+  --color-ink-800: #1E2B23;
+  --color-ink-900: #0F1A14;
+
+  --color-forest-50: #EEF5EE;
+  --color-forest-100: #DFEADF;
+  --color-forest-200: #B7CFB0;
+  --color-forest-300: #9CBC94;
+  --color-forest-400: #6E9A69;
+  --color-forest-500: #4F7A4A;
+  --color-forest-600: #3F6339;
+  --color-forest-700: #2F4D2B;
+  --color-forest-800: #243D21;
+  --color-forest-900: #1A2E18;
+
+  --color-tea-100: #F3E9D5;
+  --color-tea-200: #E7D5AC;
+  --color-tea-300: #C9A66B;
+  --color-tea-400: #A98750;
+  --color-tea-500: #8C6A3A;
+  --color-tea-600: #6E5230;
+  --color-tea-700: #523D24;
+
+  --color-danger-100: #F8E4E1;
+  --color-danger-500: #C0392B;
+  --color-success-100: #DFF0E5;
+  --color-success-500: #2E7D52;
+  --color-warning-100: #F8ECD8;
+  --color-warning-500: #B4762A;
+  --color-info-100: #E1ECF6;
+  --color-info-500: #3B6EA5;
+}
+
+/* === SEMANTIC === */
+:root {
+  --color-background: var(--color-cream-50);
+  --color-surface: #FFFFFF;
+  --color-surface-muted: var(--color-cream-100);
+  --color-surface-sunken: var(--color-cream-200);
+  --color-foreground: var(--color-ink-900);
+  --color-foreground-muted: var(--color-ink-500);
+  --color-foreground-subtle: var(--color-ink-400);
+  --color-foreground-inverted: var(--color-cream-50);
+  --color-border: var(--color-cream-200);
+  --color-border-strong: var(--color-ink-200);
+  --color-primary: var(--color-forest-600);
+  --color-primary-hover: var(--color-forest-700);
+  --color-primary-foreground: #FFFFFF;
+  --color-accent: var(--color-tea-500);
+  --color-accent-foreground: #FFFFFF;
+  --color-ring: var(--color-forest-500);
+  --color-destructive: var(--color-danger-500);
+  --color-on-destructive: #FFFFFF;
+}
+
+/* === TYPOGRAPHY === */
+:root {
+  --font-serif: 'Fraunces', 'Noto Serif TC', ui-serif, Georgia, serif;
+  --font-sans: 'Inter', 'Noto Sans TC', ui-sans-serif, system-ui, sans-serif;
+  --font-tc: 'Noto Serif TC', 'Fraunces', serif;
+}
+
+/* === RADII === */
+:root {
+  --radius-sm: 0.5rem;
+  --radius-md: 0.875rem;
+  --radius-lg: 1.5rem;
+  --radius-xl: 2rem;
+}
+
+/* === SHADOWS === */
+:root {
+  --shadow-soft: 0 1px 2px rgba(15, 26, 20, 0.04);
+  --shadow-card: 0 4px 16px rgba(15, 26, 20, 0.06);
+  --shadow-lift: 0 12px 32px rgba(15, 26, 20, 0.10);
+  --shadow-inset: inset 0 1px 0 rgba(255, 255, 255, 0.6);
+}
+
+/* === MOTION === */
+:root {
+  --duration-fast: 150ms;
+  --duration-base: 250ms;
+  --duration-slow: 400ms;
+  --ease-out-soft: cubic-bezier(0.16, 1, 0.3, 1);
+}

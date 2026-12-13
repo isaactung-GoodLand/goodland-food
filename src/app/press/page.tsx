@@ -3,6 +3,7 @@ import { PageShell } from "@/components/page-shell";
 import { Reveal } from "@/components/reveal";
 import { ArrowUpRight } from "lucide-react";
 import { SITE_URL, webPageJsonLd } from "@/lib/company-facts";
+import { OUTLET_COLORS } from "@/lib/design-tokens";
 import { JsonLd } from "@/components/json-ld";
 
 export const metadata: Metadata = {
@@ -29,7 +30,7 @@ const PRESS = [
   {
     outlet: "香港經濟日報 HKET",
     name: "HKET",
-    color: "#A8201A",
+    color: OUTLET_COLORS.HKET,
     initial: "經",
     title: "食品創新科技公司研港式奶茶沖茶機",
     date: "2022",
@@ -39,7 +40,7 @@ const PRESS = [
   {
     outlet: "自由時報 LTN",
     name: "LTN",
-    color: "#1F4E9D",
+    color: OUTLET_COLORS.LTN,
     initial: "LT",
     title: "立陶宛奶水卡關中國 台廠甘田接手",
     date: "2022",
@@ -49,7 +50,7 @@ const PRESS = [
   {
     outlet: "TVBS",
     name: "TVBS",
-    color: "#000000",
+    color: OUTLET_COLORS.TVBS,
     initial: "TV",
     title: "台廠自製港式奶茶機 8 分鐘沖出茶餐廳味道",
     date: "2022",
@@ -59,7 +60,7 @@ const PRESS = [
   {
     outlet: "Focus Taiwan",
     name: "FT",
-    color: "#0F4A2A",
+    color: OUTLET_COLORS.FOCUS_TAIWAN,
     initial: "FT",
     title: "Taiwan firm steps in for Lithuanian milk",
     date: "2022",
@@ -69,7 +70,7 @@ const PRESS = [
   {
     outlet: "2019 上海國際食品展",
     name: "SFF",
-    color: "#8C6A3A",
+    color: OUTLET_COLORS.SFF,
     initial: "SFF",
     title: "立陶宛館 - 甘田首次國際曝光",
     date: "2019",
