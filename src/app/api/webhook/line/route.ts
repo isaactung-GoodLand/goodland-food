@@ -64,7 +64,11 @@ export async function POST(request: Request) {
   const secret = process.env.LINE_CHANNEL_SECRET ?? '';
   if (!secret) {
     console.error('[chat/line] 未設定 LINE_CHANNEL_SECRET,拒絕收單');
-    return Response.json({ error: 'server not configured' }, { status: 503 });
+    // v2 = AI 客服版（KB 自動回覆 + 人工升級）
+    return Response.json(
+      { error: 'server not configured', v: 'chat-ai-v2' },
+      { status: 503 },
+    );
   }
 
   const ch = getChannel();
