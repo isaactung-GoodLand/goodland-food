@@ -162,6 +162,32 @@ describe('社群發布佇列(真實 Neon dev DB)', () => {
     }
   });
 
+  it('6b. ⚠️ claimDue 不取排程時間未到的 job(定時發布的安全閘門)', async () => {
+    // 未來排程 → 不該被取到
+    const future = await draft();
+    await pool.query(
+      `UPDATE social_publish_jobs
+          SET status = 'approved', scheduled_for = NOW() + INTERVAL '1 day'
+        WHERE id = $1`,
+      [future.id]
+    );
+
+    // 過去排程 → 應該被取到
+    const past = await draft();
+    await pool.query(
+      `UPDATE social_publish_jobs
+          SET status = 'approved', scheduled_for = NOW() - INTERVAL '1 day'
+        WHERE id = $1`,
+      [past.id]
+    );
+
+    const claimed = await claimDue(50, undefined, TAG);
+    const ids = claimed.map((c) => c.id);
+
+    expect(ids).not.toContain(future.id);
+    expect(ids).toContain(past.id);
+  });
+
   it('7. claimDue 後 status 變 publishing 且 attempts+1', async () => {
     const job = await draft();
     const mine = await approveAndClaim(job.id);

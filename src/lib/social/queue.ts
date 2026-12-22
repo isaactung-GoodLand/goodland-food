@@ -60,6 +60,7 @@ export interface PublishJob {
   retryable: boolean | null;
   approved_at: string | null;
   published_at: string | null;
+  scheduled_for: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -95,7 +96,7 @@ export const DEFAULT_MAX_ATTEMPTS = 3;
 const JOB_COLUMNS = `
   id, platform, target_account_id, media_path, media_url, caption,
   status, attempts, content_id, permalink, last_error, retryable,
-  approved_at, published_at, created_at, updated_at`;
+  approved_at, published_at, scheduled_for, created_at, updated_at`;
 
 /** 確保佇列表存在(冪等)。 */
 export async function ensurePublishTable(): Promise<void> {
@@ -116,13 +117,19 @@ export async function ensurePublishTable(): Promise<void> {
       retryable         BOOLEAN,
       approved_at       TIMESTAMPTZ,
       published_at      TIMESTAMPTZ,
+      scheduled_for     TIMESTAMPTZ,
       created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
+  // 舊表可能沒有這個欄位（冪等補上）
   await pool.query(
-    `CREATE INDEX IF NOT EXISTS idx_social_publish_jobs_status
-       ON social_publish_jobs (status, created_at)`
+    `ALTER TABLE social_publish_jobs
+       ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ`
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_social_publish_jobs_sched
+       ON social_publish_jobs (status, scheduled_for)`
   );
 }
 
@@ -260,6 +267,10 @@ export async function claimDue(
   const conditions: string[] = [
     `status = 'approved'`,
     `attempts < max_attempts`,
+    // 定時發布：只取排程時間已到的 job。
+    // 沒有這行的話，核准後會立刻發布，「排程」形同虛設。
+    // scheduled_for 為 NULL 的（沒有指定時間）視為立即可發。
+    `(scheduled_for IS NULL OR scheduled_for <= NOW())`,
   ];
   const params: unknown[] = [];
   let nextParam = 2; // $1 一律是 limit
