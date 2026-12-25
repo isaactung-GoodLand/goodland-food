@@ -152,20 +152,40 @@ async function main() {
 
   // ── 冪等檢查：今天是否已經建過草稿 ──
   //
-  // ⚠️ 用 created_at 判定「今天」，不是 scheduled_for。
-  //    原因：晚間時段（例如 20:00）在建立當天已經過期時會順延到明天，
-  //    那時 scheduled_for 落在「明天」的視窗外 → 會被誤判成「今天還沒排」，
-  //    重跑就會重複建立草稿（實測會多建 2 筆）。
+  // ⚠️ 2026-12-26 修正（實測 bug，重建 11 筆草稿）：
+  //
+  //    冪等鍵必須是「**排定的那一天（本地時區）**」。
+  //
+  //    錯法 1：拿 created_at 的「當日」比對
+  //      → 排程跨午夜重跑時，created_at 落在不同日 → 誤判為「還沒排」→ 重複建立。
+  //    錯法 2（本來想改成這個，仍然錯）：拿 scheduled_for 的 UTC 日期比對
+  //      → scheduled_for 是 UTC，但 slot（08:00/12:00/20:00） 是**本地時間**換算過去的。
+  //      本地 2026-12-26 08:00 = UTC 2026-12-26 00:00（因為台灣是 UTC+8，
+  //      08:00 本地 → 00:00 UTC），日期剛好跨日 → 兩邊的「日期」永遠對不上。
+  //
+  //    正確做法：**兩邊都先換算成本地時區的日期**再比對。
+  //      - 草稿的排定日：scheduled_for 轉本地時區後取日期
+  //      - 今天的排定日：now 轉本地時區後取日期
+  //    這樣不論何時重跑（跨午夜也一樣），只要「目標排定日」排滿就不會重建。
   const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const todayEnd = new Date(todayStart.getTime() + 86_400_000);
+
+  /** 把時間換算成本地時區後取 YYYY-MM-DD */
+  const localDayKey = (raw: string | Date | null | undefined): string | null => {
+    if (!raw) return null;
+    const d = raw instanceof Date ? raw : new Date(raw);
+    if (Number.isNaN(d.getTime())) return null;
+    // toLocaleDateString('en-CA') 會給 YYYY-MM-DD（en-CA 的日期格式就是 ISO）
+    return d.toLocaleDateString('en-CA');
+  };
+
+  const todayKey = localDayKey(now);
 
   const existing = await listJobs('draft', 200);
   const alreadyToday = existing.filter((j) => {
     if (j.platform !== 'threads') return false;
     if (!j.caption?.startsWith(DRAFT_MARKER)) return false;
-    const t = new Date(j.created_at);
-    return t >= todayStart && t < todayEnd;
+    // 用 scheduled_for 的本地日期當排定日鍵；沒有才退回 created_at
+    return localDayKey(j.scheduled_for) ?? localDayKey(j.created_at) === todayKey;
   });
 
   if (alreadyToday.length >= MAX_PER_DAY) {
@@ -175,6 +195,7 @@ async function main() {
         created: 0,
         reason: 'already_scheduled',
         existing_today: alreadyToday.length,
+        day_key: todayKey,
       }) + '\n'
     );
     return;
