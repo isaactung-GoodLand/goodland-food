@@ -54,26 +54,52 @@ async function main(): Promise<void> {
     process.argv[2] ??
     '';
 
+  // ⭐ 2026-12-25：支援 --redirect=<url> 覆寫交換時的 redirect_uri。
+  //
+  //    為什麼需要：OAuth code 是「綁定」發起授權時那個 redirect_uri 的。
+  //    若 Isaac 是用 https://localhost/ 授權的（後台白名單存不進正式網域時的備援），
+  //    交換時就必須用同一個值 → 否則 Meta 會拒絕。
+  //
+  //    用法：npx tsx scripts/threads-authorize-cli.ts --redirect=https://localhost/ "<網址或code>"
+  const argv = process.argv.slice(2);
+  const redirectArg = argv.find((a) => a.startsWith('--redirect='));
+  if (redirectArg) {
+    process.env.OAUTH_REDIRECT_URI = redirectArg.split('=').slice(1).join('=');
+    argv.splice(argv.indexOf(redirectArg), 1);
+    console.log(`ℹ️  交換時使用 redirect_uri: ${process.env.OAUTH_REDIRECT_URI}`);
+  }
+  const codeArg = argv.find((a) => !a.startsWith('--')) ?? '';
+
   // ⭐ 2026-12-25：允許直接貼整個網址，自動抽出 code。
   //    Isaac 授權後瀏覽器網址列會是：
   //      https://goodland-food.vercel.app/api/social/oauth/callback?code=AQBxxxx#_
   //    或 error.json?error_message=...&error_code=1349168
   //    不要求他手動撈 code，貼整串進來即可。
-  let code = raw.trim();
+  let code = (raw || codeArg).trim();
   let errorHint = '';
 
   if (code.includes('code=')) {
     try {
       const u = new URL(code);
-      code = u.searchParams.get('code') ?? '';
+      // ⚠️ 2026-12-25 修正：先用 searchParams.get('code')，但要避開 error_code。
+      //    `error.json?error_code=1349245` 這類錯誤網址的 query 裡沒有真的 code，
+      //    但若用 regex /[?&]code=/ 會誤抓到 "error_code=1349245" 的值。
+      //    → 改用 URL.searchParams（只認精確的 "code" key）。
+      const realCode = u.searchParams.get('code');
+      code = realCode ?? '';
       const err = u.searchParams.get('error_message');
       const errCode = u.searchParams.get('error_code');
       if (err) {
         errorHint = `授權網址帶回錯誤：error_code=${errCode ?? '?'}\n${err}\n`;
       }
+      // error.json 沒有 code → 這是失敗網址，不是成功網址
+      if (!realCode && u.pathname.includes('error.json')) {
+        code = '';
+      }
     } catch {
       // 不是完整網址 → 當成純 code 處理
-      const m = code.match(/[?&]code=([^&#]+)/);
+      // ⚠️ regex 要用 (?<![?&]) 或明確邊界，避免抓到 "error_code=" 的值
+      const m = code.match(/[?&](?:^|[?&])code=([^&#]+)/);
       if (m) code = m[1];
     }
   }

@@ -58,8 +58,14 @@ export async function exchangeOAuthCode(code: string): Promise<
 > {
   const clientId = process.env.FB_APP_ID;
   const clientSecret = process.env.FB_APP_SECRET;
+  // ⚠️ 2026-12-25：redirect_uri 可被覆寫（OAUTH_REDIRECT_URI）。
+  //    原因：OAuth code 是**綁定**發起授權時那個 redirect_uri 的。
+  //    若用 https://localhost/ 授權，交換時就必須用同一個值，
+  //    否則 Meta 會拒絕 → 所以兩個值必須能切換。
   const redirectUri =
-    process.env.FB_REDIRECT_URI ?? 'https://goodland-food.vercel.app/api/social/oauth/callback';
+    process.env.OAUTH_REDIRECT_URI ??
+    process.env.FB_REDIRECT_URI ??
+    'https://goodland-food.vercel.app/api/social/oauth/callback';
 
   // ⚠️ 2026-12-25 修正：原本這裡「FB_APP_ID / FB_APP_SECRET 缺一就直接失敗」。
   //    但 Threads 的授權流程根本不需要 FB 憑證（用 Threads App ID/Secret 就行），
