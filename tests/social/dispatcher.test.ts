@@ -487,8 +487,30 @@ describe('社群發布 dispatcher(真實 Neon dev DB)', () => {
     expect(after!.last_error).toContain('影片規格');
   });
 
-  it('14. Threads 缺 media_url → needs_review(Threads 一樣要公開 URL)', async () => {
-    const job = await draft({ platform: 'threads', mediaUrl: null });
+  it('14. Threads 缺 media_url 但有 caption → 純文字貼文可以發(2026-12-25 修正)', async () => {
+    // ⚠️ 舊版斷言是「缺 media_url → needs_review」。
+    //    2026-12-25 修正：Threads 純文字貼文(TEXT)不需要媒體，
+    //    這條舊斷言會讓真正的純文字貼文永遠發不出去。
+    const job = await draft({
+      platform: 'threads',
+      mediaUrl: null,
+      caption: '純文字貼文,沒有媒體',
+    });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({ tokens: { threads: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(thMock).toHaveBeenCalledTimes(1);
+    expect(thMock.mock.calls[0][0].mediaType).toBe('TEXT');
+    expect(thMock.mock.calls[0][0].text).toBe('純文字貼文,沒有媒體');
+    expect(summary.published).toBe(1);
+
+    const after = await getJob(job.id);
+    expect(after!.status).toBe('published');
+  });
+
+  it('14a. Threads media_url 與 caption 都空 → needs_review', async () => {
+    const job = await draft({ platform: 'threads', mediaUrl: null, caption: '   ' });
     await approve(job.id);
 
     const summary = await dispatchPublishes({ tokens: { threads: FAKE_TOKEN }, targetPrefix: TAG });
@@ -498,7 +520,7 @@ describe('社群發布 dispatcher(真實 Neon dev DB)', () => {
 
     const after = await getJob(job.id);
     expect(after!.status).toBe('needs_review');
-    expect(after!.last_error).toContain('公開媒體 URL');
+    expect(after!.last_error).toContain('缺少內容');
   });
 
   it('14b. Threads 有 media_url → 以 VIDEO 發布', async () => {
@@ -517,6 +539,22 @@ describe('社群發布 dispatcher(真實 Neon dev DB)', () => {
 
     const after = await getJob(job.id);
     expect(after!.status).toBe('published');
+  });
+
+  it('14c. Threads 圖片網址 → 以 IMAGE 發布', async () => {
+    const job = await draft({
+      platform: 'threads',
+      mediaUrl: 'https://cdn.example/th.jpg',
+      caption: '配圖貼文',
+    });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({ tokens: { threads: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(thMock).toHaveBeenCalledTimes(1);
+    expect(thMock.mock.calls[0][0].mediaType).toBe('IMAGE');
+    expect(thMock.mock.calls[0][0].imageUrl).toBe('https://cdn.example/th.jpg');
+    expect(summary.published).toBe(1);
   });
 
   it('15. resolveToken 優先使用注入值,再看環境變數,都沒有回 null', () => {
@@ -540,6 +578,50 @@ describe('社群發布 dispatcher(真實 Neon dev DB)', () => {
 
     expect(resolveToken('facebook')).toBeNull();
     expect(resolveToken('threads')).toBeNull();
+  });
+
+  it('15b. Threads token 的 fallback 鏈包含 THREADS_ACCESS_TOKEN（credential-store 寫入的名稱）', () => {
+    // ⚠️ 這是 2026-12-25 修的 bug：credential-store 寫 THREADS_ACCESS_TOKEN，
+    //    但 dispatcher 原本只認 META_THREADS_TOKEN → 名稱對不上，token 讀不到。
+    process.env.THREADS_ACCESS_TOKEN = 'ENV_THREADS_ACCESS_TOKEN';
+    expect(resolveToken('threads')).toBe('ENV_THREADS_ACCESS_TOKEN');
+
+    // 優先序：META_THREADS_TOKEN > THREADS_ACCESS_TOKEN > FB_PAGE_ACCESS_TOKEN
+    process.env.META_THREADS_TOKEN = 'ENV_META_THREADS_TOKEN';
+    expect(resolveToken('threads')).toBe('ENV_META_THREADS_TOKEN');
+
+    delete process.env.META_THREADS_TOKEN;
+    process.env.FB_PAGE_ACCESS_TOKEN = 'ENV_FB_TOKEN';
+    expect(resolveToken('threads')).toBe('ENV_THREADS_ACCESS_TOKEN');
+
+    delete process.env.THREADS_ACCESS_TOKEN;
+    expect(resolveToken('threads')).toBe('ENV_FB_TOKEN');
+
+    delete process.env.FB_PAGE_ACCESS_TOKEN;
+    expect(resolveToken('threads')).toBeNull();
+  });
+
+  it('15c. 佔位 target id（PENDING_OAUTH 等）→ needs_review，不會拿去打 API', async () => {
+    // ⚠️ 2026-12-25 新增的防護。OAuth 還沒打通時，草稿的 target 是佔位字串。
+    //    若不擋，dispatcher 會拿假 id 去打 API 並消耗 attempts。
+    const thMock = vi.mocked(publishThreadsPost);
+    const job = await draft({
+      platform: 'threads',
+      targetAccountId: 'PENDING_OAUTH',
+      caption: '測試佔位 target',
+    });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({ tokens: { threads: FAKE_TOKEN } });
+
+    expect(summary.published).toBe(0);
+    expect(summary.needsReview).toBe(1);
+    // 絕對不該發出任何 API 請求
+    expect(thMock).not.toHaveBeenCalled();
+
+    const after = await getJob(job.id);
+    expect(after!.status).toBe('needs_review');
+    expect(after!.last_error).toContain('target id 尚未就緒');
   });
 
   it('16. getTargetAccountId 讀環境變數,沒有就回 null', () => {

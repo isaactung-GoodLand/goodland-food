@@ -59,8 +59,47 @@ export interface ThreadsPublishInput {
   /** IMAGE 用的公開 URL */
   imageUrl?: string | null;
   isAiGenerated?: boolean;
-  /** publish 前等待毫秒（官方建議 30 秒，測試設 0） */
+  /**
+   * 要回覆的貼文 id（官方參數 reply_to_id）。
+   *
+   * ⚠️ 2026-12-25：早先以為 Threads API 不支援 reply_to_id（搜尋無果），
+   *    經 Gemini CLI 交叉查證官方文件後確認**有這個參數**。
+   *    官方文件：developers.facebook.com/docs/threads/posts
+   *    → reply_to_id：要被回覆的貼文 id
+   *    → reply_control：everyone / accounts_you_follow / mentioned_only /
+   *      parent_post_author_only / followers_only（誰能回覆）
+   */
+  replyToId?: string | null;
+  /** reply_control：限制誰能回覆這則（官方值） */
+  replyControl?:
+    | 'everyone'
+    | 'accounts_you_follow'
+    | 'mentioned_only'
+    | 'parent_post_author_only'
+    | 'followers_only'
+    | null;
+  /** publish 前等待毫秒（相容舊參數；新版改用容器狀態輪詢） */
   waitBeforePublishMs?: number;
+  /**
+   * 等待容器 ready 的最長毫秒（預設 90 秒）。
+   *
+   * ⭐ 2026-12-25：官方文件只說「等約 30 秒」，但實務上**固定等待不可靠**：
+   *    媒體（圖片/影片）是 Meta 端非同步抓取處理的，處理時間不固定。
+   *    固定 30 秒後就 publish，若容器還沒好 →
+   *    Meta 回 "The requested resource does not exist"（錯誤訊息完全看不出原因）。
+   *
+   *    正確做法（社群實作驗證）：輪詢 GET /{creation_id}?fields=status,error_message
+   *    直到 status == FINISHED 再 publish。
+   *    status 意義：
+   *      IN_PROGRESS → 還在處理，publish 會失敗
+   *      FINISHED    → 可以 publish ✅
+   *      PUBLISHED   → 已發佈
+   *      ERROR       → 處理失敗（看 error_message）
+   *      EXPIRED     → 過期，要重建容器
+   */
+  containerReadyTimeoutMs?: number;
+  /** 輪詢間隔毫秒（預設 2000） */
+  containerPollIntervalMs?: number;
 }
 
 export interface PublishResult {
@@ -79,8 +118,15 @@ export interface PublishResult {
 /** Threads 文案上限（官方：500 字元） */
 export const THREADS_TEXT_LIMIT = 500;
 
-/** 官方建議的 publish 前等待時間（毫秒） */
-export const THREADS_DEFAULT_WAIT_MS = 30_000;
+/**
+ * 官方建議的 publish 前等待時間（毫秒）。
+ *
+ * ⚠️ 2026-12-25：**預設改為 0**。
+ *    官方說「等約 30 秒」是平均值而非保證，媒體由 Meta 端非同步抓取處理，
+ *    時間不固定。現在改成輪詢容器 status 直到 FINISHED（見 containerReadyTimeoutMs），
+ *    比固定等待可靠。保留此常數僅為相容舊呼叫端。
+ */
+export const THREADS_DEFAULT_WAIT_MS = 0;
 
 /** 本模組支援的 media_type */
 export const THREADS_MEDIA_TYPES = ['TEXT', 'IMAGE', 'VIDEO'] as const;
@@ -159,7 +205,11 @@ export async function publishThreadsPost(input: ThreadsPublishInput): Promise<Pu
     text,
     imageUrl,
     isAiGenerated,
+    replyToId,
+    replyControl,
     waitBeforePublishMs = THREADS_DEFAULT_WAIT_MS,
+    containerReadyTimeoutMs,
+    containerPollIntervalMs,
   } = input;
 
   const stages: { step: string; ok: boolean; detail?: string }[] = [];
@@ -229,6 +279,10 @@ export async function publishThreadsPost(input: ThreadsPublishInput): Promise<Pu
 
   if (isAiGenerated != null) body.is_ai_generated = isAiGenerated;
 
+  // reply_to_id / reply_control（官方參數，2026-12-25 經 Gemini CLI 交叉查證確認）
+  if (replyToId) body.reply_to_id = replyToId;
+  if (replyControl) body.reply_control = replyControl;
+
   // ── 步驟 1：建立容器 ──
   let containerId: string;
   try {
@@ -253,12 +307,80 @@ export async function publishThreadsPost(input: ThreadsPublishInput): Promise<Pu
     );
   }
 
-  // ── 步驟 2：等待（官方建議約 30 秒，讓媒體處理完）──
-  if (waitBeforePublishMs > 0) {
+  // ── 步驟 2：等待容器 ready ──
+  //
+  // ⭐ 2026-12-25：改成「輪詢容器狀態」而非固定等待。
+  //    官方文件說「等約 30 秒」是平均值，不是保證。
+  //    媒體由 Meta 端非同步抓取處理，時間不固定；
+  //    容器沒 ready 就 publish → Meta 回 "The requested resource does not exist"，
+  //    錯誤訊息完全看不出真正原因（極易誤判）。
+  const pollIntervalMs = containerPollIntervalMs ?? 2000;
+  const readyTimeoutMs = containerReadyTimeoutMs ?? 90_000;
+
+  // 相容舊參數：若明確給了 waitBeforePublishMs 且沒給 timeout，先睡一下
+  if (waitBeforePublishMs && waitBeforePublishMs > 0) {
     await sleep(waitBeforePublishMs);
-    stages.push({ step: 'wait', ok: true, detail: `等待 ${waitBeforePublishMs}ms` });
+  }
+
+  // 輪詢 GET /{creation_id}?fields=status,error_message
+  let containerStatus = 'UNKNOWN';
+  let containerErrorMessage: string | undefined;
+  const deadline = Date.now() + readyTimeoutMs;
+  let ready = false;
+  // ⚠️ 2026-12-25：若回應完全沒有 status 欄位（例如權限不足或端點不支援），
+  //    不要卡在輪詢裡 —— 退回舊的固定等待行為（不額外等待），維持既有行為相容。
+  let statusUnsupported = false;
+
+  while (Date.now() < deadline) {
+    try {
+      const res = await graphFetch<{
+        status?: string;
+        error_message?: string;
+      }>(`${THREADS_BASE}/${containerId}?fields=status,error_message`, token, {
+        retries: 1,
+      });
+      const rawStatus = res.data?.status;
+      if (!rawStatus) {
+        // 查不到 status → 無法用輪詢判斷，改走相容路徑
+        statusUnsupported = true;
+        break;
+      }
+      containerStatus = String(rawStatus);
+      containerErrorMessage = res.data?.error_message;
+      if (containerStatus === 'FINISHED' || containerStatus === 'PUBLISHED') {
+        ready = true;
+        break;
+      }
+      if (containerStatus === 'ERROR' || containerStatus === 'EXPIRED') {
+        break; // 終態，跳出
+      }
+    } catch {
+      // 輪詢期間查不到（容器還沒建立完）是正常現象，繼續等
+    }
+    await sleep(pollIntervalMs);
+  }
+
+  if (statusUnsupported) {
+    // 相容路徑：無法取得 status → 直接 publish（沿用舊行為）
+    stages.push({
+      step: 'wait',
+      ok: true,
+      detail: '容器 status 不可用，略過輪詢直接發布',
+    });
+  } else if (!ready) {
+    const detail =
+      containerStatus === 'ERROR'
+        ? `容器處理失敗：${containerErrorMessage ?? '未提供原因'}`
+        : containerStatus === 'EXPIRED'
+          ? '容器已過期，需重新建立'
+          : `等待容器 ready 超時（${readyTimeoutMs}ms，最後狀態=${containerStatus}）`;
+    return fail(stages, 'wait', detail, false, detail);
   } else {
-    stages.push({ step: 'wait', ok: true, detail: '略過等待' });
+    stages.push({
+      step: 'wait',
+      ok: true,
+      detail: `容器狀態=${containerStatus}（輪詢確認 ready）`,
+    });
   }
 
   // ── 步驟 3：發布 ──
@@ -287,4 +409,52 @@ export async function publishThreadsPost(input: ThreadsPublishInput): Promise<Pu
 
   // Threads API 未提供穩定的 permalink 欄位 → 回傳 null（不影響成功判定）
   return { ok: true, contentId: mediaId, permalink: null, error: null, retryable: false, stages };
+}
+
+// ─────────────────────────────────────────────────────────────
+// 刪除
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 刪除一則已發布的 Threads 貼文。
+ *
+ * ⚠️ 2026-12-25 修正（經 Gemini CLI 交叉查證 + 官方文件比對）：
+ *    正確端點是 `DELETE /{threads-media-id}` —— **path 只放 media id，不放 threads user id**。
+ *    早先版本寫成 `/{threadsUserId}/{mediaId}` 是錯的。
+ *
+ *    需求權限：threads_basic + **threads_delete**
+ *    限制：只能刪自己發的貼文；每 24 小時 100 次刪除配額。
+ *
+ *    實務上可靠的刪除方式是**手動**：Threads App → 該貼文 → ⋯ → 刪除。
+ *    API 失敗時呼叫端要能接受這個結果。
+ */
+export async function deleteThreadsPost(input: {
+  threadsUserId: string;
+  token: string;
+  /** 已發布的 media id（publishThreadsPost 回傳的 contentId） */
+  contentId: string;
+}): Promise<{ ok: boolean; error: string | null; retryable: boolean }> {
+  const { threadsUserId, token, contentId } = input;
+
+  if (!contentId) {
+    return { ok: false, error: '缺少 contentId（media id）', retryable: false };
+  }
+
+  try {
+    // 官方：DELETE /{threads-media-id}（threadsUserId 保留為參數供呼叫端對照，不進 path）
+    const res = await graphFetch(`${THREADS_BASE}/${contentId}`, token, {
+      method: 'DELETE',
+      retries: 0,
+    });
+    // Graph DELETE 成功回 { success: true } 或空物件
+    const ok = res.data?.success !== false;
+    return { ok, error: ok ? null : '刪除被平台拒絕', retryable: false };
+  } catch (e) {
+    const err = describeError(e);
+    return {
+      ok: false,
+      error: `刪除失敗：${scrubToken(err, token)}（若平台未開放此端點或缺 threads_delete 權限，請手動刪除）`,
+      retryable: isRetryableError(e),
+    };
+  }
 }

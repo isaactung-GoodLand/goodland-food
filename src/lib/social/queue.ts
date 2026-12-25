@@ -61,6 +61,12 @@ export interface PublishJob {
   approved_at: string | null;
   published_at: string | null;
   scheduled_for: string | null;
+  /**
+   * 串文用：這筆要回覆哪一筆 job（指向同一則串的主貼）。
+   * ⚠️ 2026-12-25 新增。主貼發布後 dispatcher 會帶入主貼的 media id
+   *    作為 reply_to_id（Threads 官方參數）。
+   */
+  reply_to_job_id: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -88,6 +94,11 @@ export interface CreateDraftInput {
   media_path?: string | null;
   media_url?: string | null;
   caption: string;
+  /**
+   * 串文用：這筆要回覆哪一筆 job（主貼）。
+   * ⚠️ 2026-12-25 新增。
+   */
+  reply_to_job_id?: number | null;
 }
 
 /** 預設最大重試次數。 */
@@ -96,7 +107,8 @@ export const DEFAULT_MAX_ATTEMPTS = 3;
 const JOB_COLUMNS = `
   id, platform, target_account_id, media_path, media_url, caption,
   status, attempts, content_id, permalink, last_error, retryable,
-  approved_at, published_at, scheduled_for, created_at, updated_at`;
+  approved_at, published_at, scheduled_for, reply_to_job_id,
+  created_at, updated_at`;
 
 /** 確保佇列表存在(冪等)。 */
 export async function ensurePublishTable(): Promise<void> {
@@ -127,6 +139,12 @@ export async function ensurePublishTable(): Promise<void> {
     `ALTER TABLE social_publish_jobs
        ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ`
   );
+  // ⚠️ 2026-12-25：串文用 —— 這筆要回覆哪一筆 job（指向同一則串的主貼）。
+  //    dispatcher 會在主貼發布後，把主貼的 media id 填進這筆的 reply_to_id。
+  await pool.query(
+    `ALTER TABLE social_publish_jobs
+       ADD COLUMN IF NOT EXISTS reply_to_job_id INTEGER`
+  );
   await pool.query(
     `CREATE INDEX IF NOT EXISTS idx_social_publish_jobs_sched
        ON social_publish_jobs (status, scheduled_for)`
@@ -138,8 +156,8 @@ export async function createDraft(input: CreateDraftInput): Promise<PublishJob> 
   await ensurePublishTable();
   const { rows } = await pool.query(
     `INSERT INTO social_publish_jobs
-       (platform, target_account_id, media_path, media_url, caption, status)
-     VALUES ($1, $2, $3, $4, $5, 'draft')
+       (platform, target_account_id, media_path, media_url, caption, status, reply_to_job_id)
+     VALUES ($1, $2, $3, $4, $5, 'draft', $6)
      RETURNING ${JOB_COLUMNS}`,
     [
       input.platform,
@@ -147,6 +165,7 @@ export async function createDraft(input: CreateDraftInput): Promise<PublishJob> 
       input.media_path ?? null,
       input.media_url ?? null,
       input.caption ?? '',
+      input.reply_to_job_id ?? null,
     ]
   );
   return rows[0] as PublishJob;
@@ -157,21 +176,89 @@ export async function createDraft(input: CreateDraftInput): Promise<PublishJob> 
  *
  * 其他狀態(例如 approved / publishing / published)一律拒絕 ——
  * 避免重複核准造成重複發佈。
+ *
+ * ⚠️ 2026-12-25：新增 scheduledFor 參數,讓核准時可以指定發布時間。
+ *   安全規則:排定時間**不得早於當下** —— 否則會立刻被 dispatcher 取走送出,
+ *   等於繞過人工覆核的節奏控制。違反時直接丟錯,不做靜默修正。
+ *
+ * @param scheduledFor 指定發布時間(new Date)。不給則沿用原值。
  */
-export async function approve(id: number): Promise<PublishJob> {
+export async function approve(
+  id: number,
+  scheduledFor?: Date | null
+): Promise<PublishJob> {
   await ensurePublishTable();
+
+  // 排定時間不得早於當下
+  if (scheduledFor != null) {
+    if (!(scheduledFor instanceof Date) || Number.isNaN(scheduledFor.getTime())) {
+      throw new Error('排定時間格式無效');
+    }
+    if (scheduledFor.getTime() < Date.now() - 1000) {
+      throw new Error('排定時間不得早於當下');
+    }
+  }
+
   const { rows } = await pool.query(
-    `UPDATE social_publish_jobs
-        SET status = 'approved', approved_at = NOW(), updated_at = NOW(),
-            last_error = NULL
-      WHERE id = $1 AND status IN ('draft', 'rejected')
-      RETURNING ${JOB_COLUMNS}`,
-    [id]
+    scheduledFor
+      ? `UPDATE social_publish_jobs
+          SET status = 'approved', approved_at = NOW(), updated_at = NOW(),
+              last_error = NULL,
+              scheduled_for = $2
+        WHERE id = $1 AND status IN ('draft', 'rejected')
+        RETURNING ${JOB_COLUMNS}`
+      : `UPDATE social_publish_jobs
+          SET status = 'approved', approved_at = NOW(), updated_at = NOW(),
+              last_error = NULL
+        WHERE id = $1 AND status IN ('draft', 'rejected')
+        RETURNING ${JOB_COLUMNS}`,
+    scheduledFor ? [id, scheduledFor.toISOString()] : [id]
   );
   if (rows.length === 0) {
     throw new Error(`無法核准:job ${id} 不存在或狀態不為 draft/rejected`);
   }
   return rows[0] as PublishJob;
+}
+
+/**
+ * 核准前的檢查 —— 內容能不能被核准?
+ *
+ * 規則:
+ * - caption 與 media_url 皆空白 → 不可核准(沒有東西可發)
+ * - 平台需要媒體但沒有媒體 → 不可核准
+ * - scheduled_for 在過去 → 不可核准
+ *
+ * 回傳 { ok, reason? }。ok=false 時 reason 說明原因。
+ */
+export function validateForApproval(
+  job: Pick<PublishJob, 'platform' | 'caption' | 'media_url' | 'media_path'>,
+  scheduledFor?: Date | null
+): { ok: boolean; reason?: string } {
+  const hasCaption = !!(job.caption ?? '').trim();
+  const hasMedia = !!(job.media_url || job.media_path);
+
+  if (!hasCaption && !hasMedia) {
+    return { ok: false, reason: '內容為空（caption 與 media 皆無），無可發布' };
+  }
+
+  if (job.platform === 'instagram' && !job.media_url) {
+    return { ok: false, reason: 'Instagram 貼文需要公開媒體 URL' };
+  }
+
+  if (job.platform === 'facebook' && !hasMedia) {
+    return { ok: false, reason: 'Facebook 貼文需要媒體（media_path 或 media_url）' };
+  }
+
+  if (scheduledFor != null) {
+    if (!(scheduledFor instanceof Date) || Number.isNaN(scheduledFor.getTime())) {
+      return { ok: false, reason: '排定時間格式無效' };
+    }
+    if (scheduledFor.getTime() < Date.now() - 1000) {
+      return { ok: false, reason: '排定時間不得早於當下' };
+    }
+  }
+
+  return { ok: true };
 }
 
 /**

@@ -1,37 +1,168 @@
-import { GRAPH_BASE } from './graph';
+import { GRAPH_BASE, THREADS_BASE } from './graph';
+
+/**
+ * 把 Facebook user access token 換成 Threads 的長效 token。
+ *
+ * 官方（2026-12-25 經 Gemini CLI 交叉查證 developers.facebook.com/docs/threads-api）：
+ *   GET https://graph.threads.com/access_token
+ *     ?grant_type=th_exchange_token
+ *     &access_token=<threads 短效 token>
+ *     &client_secret=<threads app secret>
+ *
+ * ⚠️ Threads use case 的 Settings 頁有**獨立的 Threads App ID / Secret**，
+ *    跟 Facebook App ID 不是同一組。程式用環境變數 THREADS_APP_SECRET，
+ *    沒設定時退回 FB_APP_SECRET —— 退回是否正確**待確認**。
+ *
+ * 回傳 null 代表交換失敗 —— 呼叫端不應視為致命錯誤。
+ */
+export async function exchangeThreadsToken(
+  threadsUserToken: string
+): Promise<string | null> {
+  // ⚠️ 官方文件（2025-03-27 版）：th_exchange_token 要用
+  //    **Threads app secret**（App Dashboard > App settings > Basic > Threads App secret），
+  //    不是 Facebook App Secret。用 FB 的 secret 大機率會失敗。
+  //    沒有設定 THREADS_APP_SECRET 時退回 FB_APP_SECRET —— 退回值**可能不對**，
+  //    錯誤訊息會表現成 "invalid client secret"。
+  const clientSecret =
+    process.env.THREADS_APP_SECRET ?? process.env.FB_APP_SECRET;
+  if (!clientSecret) return null;
+
+  try {
+    const url = new URL(`${THREADS_BASE}/access_token`);
+    url.searchParams.set('grant_type', 'th_exchange_token');
+    url.searchParams.set('access_token', threadsUserToken);
+    url.searchParams.set('client_secret', clientSecret);
+
+    const res = await fetch(url.toString());
+    const data = await res.json();
+    const token = data?.access_token;
+    return typeof token === 'string' && token ? token : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * 交換 OAuth Code 並取得粉專權限資訊
  */
 export async function exchangeOAuthCode(code: string): Promise<
-  | { ok: true; token: string; pageToken: string | null; pageId: string | null }
+  | {
+      ok: true;
+      token: string;
+      pageId: string | null;
+      pageToken: string | null;
+      threadsId: string | null;
+      threadsToken: string | null;
+    }
   | { ok: false; error: string }
 > {
   const clientId = process.env.FB_APP_ID;
   const clientSecret = process.env.FB_APP_SECRET;
-  const redirectUri = process.env.FB_REDIRECT_URI ?? 'https://goodland-food.vercel.app/api/social/oauth/callback';
+  const redirectUri =
+    process.env.FB_REDIRECT_URI ?? 'https://goodland-food.vercel.app/api/social/oauth/callback';
 
-  if (!clientId || !clientSecret) {
-    return { ok: false, error: '缺少必要的環境變數 (FB_APP_ID/FB_APP_SECRET)' };
+  // ⚠️ 2026-12-25 修正：原本這裡「FB_APP_ID / FB_APP_SECRET 缺一就直接失敗」。
+  //    但 Threads 的授權流程根本不需要 FB 憑證（用 Threads App ID/Secret 就行），
+  //    → 只跑 Threads 的 App 會被擋在門外，回「缺少必要的環境變數」。
+  //    現在改成：FB 憑證只影響「要不要嘗試 FB 端點」，不是必要條件。
+  //    兩個端點都沒有可用憑證時才真的失敗。
+  const hasFbCreds = !!(clientId && clientSecret);
+  if (!hasFbCreds && !process.env.THREADS_APP_ID) {
+    return {
+      ok: false,
+      error:
+        '缺少必要的環境變數（需要 THREADS_APP_ID / THREADS_APP_SECRET，或 FB_APP_ID / FB_APP_SECRET）',
+    };
   }
 
   // 1. 換 User Access Token
-  const tokenUrl = new URL(`${GRAPH_BASE}/oauth/access_token`);
-  tokenUrl.searchParams.set('client_id', clientId);
-  tokenUrl.searchParams.set('client_secret', clientSecret);
-  tokenUrl.searchParams.set('redirect_uri', redirectUri);
-  tokenUrl.searchParams.set('code', code);
+  //
+  // ⚠️ 2026-12-25：官方文件有兩條路徑，兩種 code 都要能換。
+  //
+  //   (a) Facebook 授權（threads.com/oauth/authorize 也會跳回同一個 callback）
+  //       → POST graph.facebook.com/oauth/access_token
+  //         參數：client_id / client_secret / redirect_uri / code
+  //
+  //   (b) Threads 專屬授權（官方文件 2026-08-12 版）
+  //       → POST graph.threads.com/oauth/access_token
+  //         參數：client_id(=Threads App ID) / client_secret(=Threads App secret)
+  //                / redirect_uri / code
+  //
+  //   策略：先試 Threads 端點（用 Threads 的 client_id/secret），
+  //   失敗再退回 Facebook 端點（用 FB 的 client_id/secret）。
+  //   → 兩種授權方式產的 code 都能處理，不用管 Isaac 從哪個入口點進來。
+  //
+  //   ⚠️ 授權回跳的網址末尾可能多一段 "#_"（官方說要 strip it out）。
+  //   它在 fragment 不進 query，但保險起見在呼叫端也會剝掉。
 
-  let userToken: string;
-  try {
-    const res = await fetch(tokenUrl.toString());
-    const data = await res.json();
-    if (!res.ok) {
-      return { ok: false, error: data.error?.message ?? '無法交換 Access Token' };
+  const threadsClientId = process.env.THREADS_APP_ID ?? clientId;
+  const threadsClientSecret =
+    process.env.THREADS_APP_SECRET ?? clientSecret;
+
+  const attempts: Array<{ base: string; id: string; secret: string }> = [];
+  if (threadsClientId && threadsClientSecret) {
+    attempts.push({
+      base: `${THREADS_BASE}/oauth/access_token`,
+      id: threadsClientId,
+      secret: threadsClientSecret,
+    });
+  }
+  if (clientId && clientSecret) {
+    attempts.push({
+      base: `${GRAPH_BASE}/oauth/access_token`,
+      id: clientId,
+      secret: clientSecret,
+    });
+  }
+
+  let userToken: string | undefined;
+  let lastError = '無法交換 Access Token';
+
+  // ⚠️ 2026-12-25 修正：redirect_uri 的尾斜線陷阱。
+  //
+  //    官方文件明確說：
+  //    「Make sure this exactly matches one of the base URIs in your list of valid OAuth URIs.
+  //     Keep in mind that the App Dashboard might have added a trailing slash to your URIs,
+  //     so we recommend that you verify by checking the list.」
+  //
+  //    → 後台清單裡可能是「有尾斜線」，而我們送出的是「沒尾斜線」→
+  //      Meta 會回 redirect_uri 不符 → code 交換失敗。
+  //    → 現在自動產生「有 / 沒尾斜線」兩個版本，依序嘗試。
+  const redirectVariants = redirectUri.endsWith('/')
+    ? [redirectUri, redirectUri.slice(0, -1)]
+    : [redirectUri, `${redirectUri}/`];
+
+  for (const attempt of attempts) {
+    for (const redirect of redirectVariants) {
+      const tokenUrl = new URL(attempt.base);
+      tokenUrl.searchParams.set('client_id', attempt.id);
+      tokenUrl.searchParams.set('client_secret', attempt.secret);
+      tokenUrl.searchParams.set('redirect_uri', redirect);
+      tokenUrl.searchParams.set('code', code);
+
+      try {
+        const res = await fetch(tokenUrl.toString());
+        const data = await res.json();
+        if (res.ok && data?.access_token) {
+          userToken = data.access_token;
+          break;
+        }
+        lastError = data?.error?.message ?? lastError;
+        // redirect_uri 明顯不符時，換另一個尾斜線版本再試
+        if (/redirect_uri|redirect uri/i.test(String(data?.error?.message ?? ''))) {
+          continue;
+        }
+      } catch {
+        // 換下一個端點試
+      }
+      // 換端點（不是 redirect 版本的問題）→ 跳出內圈
+      break;
     }
-    userToken = data.access_token;
-  } catch (e) {
-    return { ok: false, error: '無法連接 Meta API' };
+    if (userToken) break;
+  }
+
+  if (!userToken) {
+    return { ok: false, error: lastError };
   }
 
   // 2. 取得粉專清單
@@ -57,5 +188,41 @@ export async function exchangeOAuthCode(code: string): Promise<
     // 忽略錯誤，視為沒有可用粉專
   }
 
-  return { ok: true, token: userToken, pageId, pageToken };
+  // 3. 取 Threads 帳號 id
+  //
+  // ⚠️ 2026-12-25 新增：Threads 的 publishing target id 不是 Page id，
+  //    是另一個數字（Threads 專屬 user id）。沒有它 publish-threads.ts 無法發文。
+  //
+  //    抓法：同一支 user token 打 graph.threads.com/v1.0/me
+  //    —— 需要 threads_basic scope。若沒授權，會回 code 190 / 403，
+  //    這裡不視為致命錯誤（threadsId = null），因為可能本來就只想用 IG。
+  let threadsId: string | null = null;
+
+  try {
+    const threadsUrl = new URL(`${THREADS_BASE}/me`);
+    threadsUrl.searchParams.set('fields', 'id,username');
+    threadsUrl.searchParams.set('access_token', userToken);
+
+    const res = await fetch(threadsUrl.toString());
+    const data = await res.json();
+    if (res.ok && data?.id) {
+      threadsId = String(data.id);
+    }
+  } catch {
+    // Threads 未授權 → 不影響 Page/IG 流程
+  }
+
+  // ── 4. 換 Threads 長效 token ──
+  //
+  // ⚠️ 2026-12-25：這一步是後來才補上的。
+  //    原始流程拿到 Threads 帳號 id 就結束，token 沒有被持久化，
+  //    dispatcher 只能用環境變數裡的舊 token（scope 不足）→ 發不出去。
+  //
+  //    只有在真的拿到 threadsId 時才嘗試交換；失敗不視為致命。
+  let threadsToken: string | null = null;
+  if (threadsId) {
+    threadsToken = await exchangeThreadsToken(userToken);
+  }
+
+  return { ok: true, token: userToken, pageId, pageToken, threadsId, threadsToken };
 }

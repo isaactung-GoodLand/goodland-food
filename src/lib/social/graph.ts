@@ -119,6 +119,11 @@ export interface GraphRequestOptions {
   timeoutMs?: number;
   /** 重試次數（只對 retryable 錯誤） */
   retries?: number;
+  /**
+   * HTTP method（預設：有 body → POST，無 body → GET）。
+   * DELETE 用於刪除已發布內容（Threads / IG）。
+   */
+  method?: 'GET' | 'POST' | 'DELETE';
 }
 
 export interface GraphResponse<T = any> {
@@ -195,6 +200,7 @@ export async function graphFetch<T = any>(
     params,
     timeoutMs = 30_000,
     retries = 2,
+    method,
   } = opts;
 
   const url = path.startsWith('http')
@@ -212,7 +218,8 @@ export async function graphFetch<T = any>(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const init: RequestInit = { signal: controller.signal, method: body ? 'POST' : 'GET' };
+      const httpMethod = method ?? (body ? 'POST' : 'GET');
+      const init: RequestInit = { signal: controller.signal, method: httpMethod };
       if (body) {
         init.headers = { 'Content-Type': 'application/json' };
         init.body = JSON.stringify(body);

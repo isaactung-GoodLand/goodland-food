@@ -7,6 +7,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   publishThreadsPost,
+  deleteThreadsPost,
   isPublicHttpsUrl,
   truncateThreadsText,
   THREADS_TEXT_LIMIT,
@@ -85,15 +86,23 @@ describe('publishThreadsPost', () => {
     expect(res.contentId).toBe('thread-999');
     expect(res.error).toBeNull();
     expect(res.retryable).toBe(false);
-    // create + publish 兩段
-    expect(calls.length).toBe(2);
-    const createCall = calls[0];
-    expect(createCall.url).toContain('https://graph.threads.com/v1.0/778899001122/threads');
-    expect(createCall.body.media_type).toBe('TEXT');
-    expect(createCall.body.text).toBe(baseInput.text);
-    const publishCall = calls[1];
-    expect(publishCall.url).toContain('/threads_publish');
-    expect(publishCall.body.creation_id).toBe('container-1');
+    // create + (狀態輪詢) + publish
+    const createCall = calls.find((c) => c.url.includes('/778899001122/threads'));
+    expect(createCall).toBeDefined();
+    expect(createCall!.url).toContain(
+      'https://graph.threads.com/v1.0/778899001122/threads'
+    );
+    expect(createCall!.body.media_type).toBe('TEXT');
+    expect(createCall!.body.text).toBe(baseInput.text);
+    const publishCall = calls.find((c) => c.url.includes('/threads_publish'));
+    expect(publishCall).toBeDefined();
+    expect(publishCall!.url).toContain('/threads_publish');
+    expect(publishCall!.body.creation_id).toBe('container-1');
+    // 輪詢必須發生在 publish 之前
+    const statusIdx = calls.findIndex((c) => c.url.includes('fields=status'));
+    const publishIdx = calls.findIndex((c) => c.url.includes('/threads_publish'));
+    expect(statusIdx).toBeGreaterThan(-1);
+    expect(publishIdx).toBeGreaterThan(statusIdx);
   });
 
   it('VIDEO 正常成功（帶 video_url）', async () => {
@@ -263,6 +272,223 @@ describe('publishThreadsPost', () => {
     expect(res.ok).toBe(false);
     expect(res.error).not.toContain(TOKEN);
     expect(res.error).toContain('[REDACTED]');
+  });
+});
+
+describe('deleteThreadsPost', () => {
+  beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn());
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('成功刪除 → 回 ok=true', async () => {
+    (fetch as any).mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ success: true }),
+    });
+
+    const res = await deleteThreadsPost({
+      threadsUserId: 'THREADS_1',
+      token: TOKEN,
+      contentId: 'MEDIA_1',
+    });
+    expect(res.ok).toBe(true);
+    expect(res.error).toBeNull();
+  });
+
+  it('缺少 contentId → 明確錯誤、不呼叫 API', async () => {
+    const res = await deleteThreadsPost({
+      threadsUserId: 'THREADS_1',
+      token: TOKEN,
+      contentId: '',
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('contentId');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('平台不支援刪除端點 → 回錯誤訊息並提示手動刪除', async () => {
+    (fetch as any).mockResolvedValueOnce({
+      ok: false,
+      status: 404,
+      text: async () => JSON.stringify({ error: { message: 'Not Found', code: 404 } }),
+    });
+
+    const res = await deleteThreadsPost({
+      threadsUserId: 'THREADS_1',
+      token: TOKEN,
+      contentId: 'MEDIA_1',
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('手動刪除');
+  });
+
+  it('token 出現在錯誤訊息 → 被 scrub 掉', async () => {
+    (fetch as any).mockResolvedValueOnce({
+      ok: false,
+      status: 403,
+      text: async () => JSON.stringify({ error: { message: `Invalid token ${TOKEN}`, code: 190 } }),
+    });
+
+    const res = await deleteThreadsPost({
+      threadsUserId: 'THREADS_1',
+      token: TOKEN,
+      contentId: 'MEDIA_1',
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).not.toContain(TOKEN);
+  });
+
+  it('reply_to_id 有帶 → 進到 container body', async () => {
+    (fetch as any)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ id: 'container-1' }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ id: 'thread-777' }),
+      });
+
+    await publishThreadsPost({
+      threadsUserId: '778899001122',
+      token: TOKEN,
+      mediaType: 'TEXT',
+      text: '回覆串',
+      replyToId: 'PARENT_POST_123',
+      replyControl: 'accounts_you_follow',
+      waitBeforePublishMs: 0,
+    });
+
+    const body = (fetch as any).mock.calls[0][1].body;
+    const parsed = typeof body === 'string' ? JSON.parse(body) : body;
+    expect(parsed.reply_to_id).toBe('PARENT_POST_123');
+    expect(parsed.reply_control).toBe('accounts_you_follow');
+  });
+
+  it('端點是 DELETE /{media-id}（不放 threads user id）', async () => {
+    (fetch as any).mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ success: true }),
+    });
+
+    await deleteThreadsPost({
+      threadsUserId: 'THREADS_1',
+      token: TOKEN,
+      contentId: 'MEDIA_1',
+    });
+
+    const calledUrl = (fetch as any).mock.calls[0][0] as string;
+    expect(calledUrl).toContain('/MEDIA_1');
+    // 官方端點：DELETE https://graph.threads.com/v1.0/{threads-media-id}
+    expect(calledUrl).not.toContain('THREADS_1');
+  });
+});
+
+/**
+ * ⭐ 2026-12-25：容器狀態輪詢（官方文件沒寫，但實務必需）
+ *
+ * 背景：媒體由 Meta 端非同步抓取處理，處理時間不固定。
+ * 官方文件只說「等約 30 秒」，但固定等待後容器可能還沒好 →
+ * publish 會回 "The requested resource does not exist"（錯誤訊息看不出原因）。
+ *
+ * 正確做法：輪詢 GET /{creation_id}?fields=status,error_message 直到 FINISHED。
+ */
+describe('publishThreadsPost 容器狀態輪詢', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('容器 IN_PROGRESS 時不 publish，等到 FINISHED 才發布', async () => {
+    let statusCallCount = 0;
+    const calls = makeFetch((call) => {
+      if (call.url.includes('/threads_publish')) return { json: { id: 'thread-ready' } };
+      if (call.url.includes('fields=status')) {
+        // 第 1 次輪詢 IN_PROGRESS，第 2 次 FINISHED
+        statusCallCount += 1;
+        return {
+          json: {
+            status: statusCallCount >= 2 ? 'FINISHED' : 'IN_PROGRESS',
+          },
+        };
+      }
+      return { json: { id: 'container-poll' } };
+    });
+
+    const res = await publishThreadsPost({
+      ...baseInput,
+      containerPollIntervalMs: 1,
+      containerReadyTimeoutMs: 5000,
+    });
+
+    expect(res.ok).toBe(true);
+    // 必須有輪詢過，且 publish 發生在輪詢之後
+    const statusCalls = calls.filter((c) => c.url.includes('fields=status'));
+    const publishIdx = calls.findIndex((c) => c.url.includes('/threads_publish'));
+    expect(statusCalls.length).toBeGreaterThanOrEqual(2);
+    expect(publishIdx).toBeGreaterThan(statusCalls.length - 1);
+  });
+
+  it('容器 status=ERROR 時中止，不發布', async () => {
+    const calls = makeFetch((call) => {
+      if (call.url.includes('fields=status')) {
+        return { json: { status: 'ERROR', error_message: '媒體下載失敗' } };
+      }
+      return { json: { id: 'container-err' } };
+    });
+
+    const res = await publishThreadsPost({
+      ...baseInput,
+      containerPollIntervalMs: 1,
+      containerReadyTimeoutMs: 5000,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('媒體下載失敗');
+    expect(calls.some((c) => c.url.includes('/threads_publish'))).toBe(false);
+  });
+
+  it('容器 status=EXPIRED 時中止', async () => {
+    const calls = makeFetch((call) => {
+      if (call.url.includes('fields=status')) return { json: { status: 'EXPIRED' } };
+      return { json: { id: 'container-exp' } };
+    });
+
+    const res = await publishThreadsPost({
+      ...baseInput,
+      containerPollIntervalMs: 1,
+      containerReadyTimeoutMs: 5000,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('過期');
+    expect(calls.some((c) => c.url.includes('/threads_publish'))).toBe(false);
+  });
+
+  it('查不到 status 欄位時相容處理：直接發布（不卡住）', async () => {
+    const calls = makeFetch((call) => {
+      if (call.url.includes('/threads_publish')) return { json: { id: 'thread-compat' } };
+      if (call.url.includes('fields=status')) return { json: { id: 'no-status-here' } };
+      return { json: { id: 'container-compat' } };
+    });
+
+    const res = await publishThreadsPost({
+      ...baseInput,
+      containerPollIntervalMs: 1,
+      containerReadyTimeoutMs: 5000,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(calls.some((c) => c.url.includes('/threads_publish'))).toBe(true);
   });
 });
 

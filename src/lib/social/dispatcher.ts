@@ -33,7 +33,7 @@
  *              META_PAGE_ID        → FB_PAGE_ID
  *   Instagram: META_IG_TOKEN       → FB_PAGE_ACCESS_TOKEN(IG 用 Page token 也行)
  *              META_IG_ID          → IG_ACCOUNT_ID
- *   Threads  : META_THREADS_TOKEN  → FB_PAGE_ACCESS_TOKEN
+ *   Threads  : META_THREADS_TOKEN  → THREADS_ACCESS_TOKEN → FB_PAGE_ACCESS_TOKEN
  *              META_THREADS_ID     → THREADS_USER_ID
  *
  * job 自己的 target_account_id 優先於環境變數(queue schema 就是這樣設計的)。
@@ -44,6 +44,7 @@ import { scrubToken } from '@/lib/social/graph';
 import {
   claimDue,
   ensurePublishTable,
+  getJob,
   markFailed,
   markPublished,
   setNeedsReview,
@@ -109,7 +110,9 @@ export interface DispatchSummary {
 const TOKEN_ENV: Record<SocialPlatform, readonly string[]> = {
   facebook: ['META_PAGE_TOKEN', 'FB_PAGE_ACCESS_TOKEN'],
   instagram: ['META_IG_TOKEN', 'FB_PAGE_ACCESS_TOKEN'],
-  threads: ['META_THREADS_TOKEN', 'FB_PAGE_ACCESS_TOKEN'],
+  // ⚠️ 2026-12-25：加上 THREADS_ACCESS_TOKEN —— credential-store 寫入的就是這個名稱。
+  //    少了它，OAuth 授權後寫進去的 token 會讀不到（名稱對不上就等於沒寫）。
+  threads: ['META_THREADS_TOKEN', 'THREADS_ACCESS_TOKEN', 'FB_PAGE_ACCESS_TOKEN'],
 };
 
 /** 各平台的目標帳號 id 環境變數(依序 fallback) */
@@ -239,15 +242,56 @@ async function callPublisher(
     return r;
   }
 
-  // Threads:只走 VIDEO(media_url 由呼叫端檢查過一定存在)
-  const r = await publishThreadsPost({
+  // Threads:依媒體來源決定 media_type
+  //
+  // ⚠️ 2026-12-25 修正：原本硬寫死 'VIDEO'，導致純文字貼文(Threads 的主要型態)
+  //    完全發不出去 —— 因為 TEXT 不需要 media_url，會在前面的媒體檢查被擋下。
+  //    判斷順序：有 video_url → VIDEO；有 image_url → IMAGE；否則 → TEXT。
+  const caption = job.caption ?? '';
+  const hasVideo = !!job.media_url && /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_url);
+  const hasImage = !!job.media_url && /\.(jpe?g|png|webp|gif)(\?|$)/i.test(job.media_url);
+
+  // ── 串文：要回覆哪一則 ──
+  //
+  // ⚠️ 2026-12-25：官方確認 Threads API 有 reply_to_id 參數 → 可以程式串文。
+  //    若這筆 job 指定了 reply_to_job_id，去查主貼已發布的 media id，
+  //    當作 reply_to_id 帶進去。主貼還沒發布 → 不帶（發成獨立貼文）。
+  let replyToId: string | undefined;
+  if (job.reply_to_job_id) {
+    const parent = await getJob(job.reply_to_job_id);
+    if (parent?.content_id) {
+      replyToId = parent.content_id;
+    }
+  }
+
+  if (hasVideo) {
+    return await publishThreadsPost({
+      threadsUserId: accountId,
+      token,
+      videoUrl: job.media_url,
+      mediaType: 'VIDEO',
+      text: caption,
+      replyToId,
+    });
+  }
+  if (hasImage) {
+    return await publishThreadsPost({
+      threadsUserId: accountId,
+      token,
+      imageUrl: job.media_url,
+      mediaType: 'IMAGE',
+      text: caption,
+      replyToId,
+    });
+  }
+  // 純文字貼文
+  return await publishThreadsPost({
     threadsUserId: accountId,
     token,
-    videoUrl: job.media_url,
-    mediaType: 'VIDEO',
-    text: job.caption ?? '',
+    mediaType: 'TEXT',
+    text: caption,
+    replyToId,
   });
-  return r;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -326,6 +370,26 @@ export async function dispatchPublishes(
       // ── 2. 目標帳號 id(job 自己的優先)──
       const accountId =
         job.target_account_id?.trim() || getTargetAccountId(job.platform);
+
+      // ⚠️ 2026-12-25：擋下佔位 target。
+      //    OAuth 還沒打通時，草稿的 target 會是 PENDING_OAUTH 這類佔位字串。
+      //    若不擋，dispatcher 會拿假 id 去打 API → 產生無意義的錯誤請求，
+      //    而且 attempts 會被消耗掉（重試 3 次後就放棄了）。
+      //    擋下 → 標 needs_review，等 OAuth 打通後人工重新核准。
+      if (accountId && /^(PENDING_|PLACEHOLDER_|TODO_|TBD_)/i.test(accountId)) {
+        const detail = `target id 尚未就緒（${job.platform}）—— OAuth 打通後重新核准`;
+        await setNeedsReview(job.id, detail);
+        summary.needsReview += 1;
+        summary.results.push({
+          id: job.id,
+          platform: job.platform,
+          ok: false,
+          contentId: null,
+          error: detail,
+        });
+        continue;
+      }
+
       if (!accountId) {
         const detail = `缺少 target id（${job.platform}）`;
         await setNeedsReview(job.id, detail);
@@ -341,10 +405,29 @@ export async function dispatchPublishes(
       }
 
       // ── 3. 媒體來源 ──
-      if (job.platform === 'instagram' || job.platform === 'threads') {
-        // IG/Threads 一定要公開 URL(Meta 端自己去抓)
+      if (job.platform === 'instagram') {
+        // IG 一定要公開 URL(Meta 端自己去抓)
         if (!job.media_url) {
           const detail = '缺少公開媒體 URL';
+          await setNeedsReview(job.id, detail);
+          summary.needsReview += 1;
+          summary.results.push({
+            id: job.id,
+            platform: job.platform,
+            ok: false,
+            contentId: null,
+            error: detail,
+          });
+          continue;
+        }
+      } else if (job.platform === 'threads') {
+        // ⚠️ 2026-12-25 修正：Threads 純文字貼文(TEXT)不需要媒體。
+        //    原本這裡要求 media_url 必填，導致純文字貼文永遠被擋在 needs_review。
+        //    現在只有 caption 也空白的才擋。
+        const hasMedia = !!job.media_url;
+        const hasText = !!(job.caption ?? '').trim();
+        if (!hasMedia && !hasText) {
+          const detail = '缺少內容（caption 與 media_url 皆為空）';
           await setNeedsReview(job.id, detail);
           summary.needsReview += 1;
           summary.results.push({
