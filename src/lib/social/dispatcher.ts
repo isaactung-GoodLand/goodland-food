@@ -48,6 +48,9 @@
  */
 
 import { pool } from '@/lib/db';
+// ⭐ 2026-12-26：貼文/回應前確認是否已貼過（兩層防護）
+import { checkAlreadyPublished } from './dedup';
+import { fetchRecentPosts } from './recent-posts';
 import { scrubToken } from '@/lib/social/graph';
 import {
   claimDue,
@@ -688,6 +691,42 @@ export async function dispatchPublishes(
           error: specIssue,
         });
         continue;
+      }
+
+      // ── 4.5 ⭐ 2026-12-26：發布前確認是否已貼過 ──
+      //
+      // Isaac：「在貼文及回應前先確認是否已貼過」
+      //
+      // createDraft() 的簽章比對只能擋「同一系統建立的重複」。
+      // 這一層直接抓帳號最近的貼文來比對 → 擋住「平台上已有但 DB 沒紀錄」的情況
+      // （人工在後台發的、别的機器建立的、DB 被清掉的）。
+      //
+      // ⚠️ 抓不到近期貼文 → 不擋（寧可漏擋也不要卡住正常發布）。
+      const recentPosts = await fetchRecentPosts(
+        job.platform as 'threads' | 'facebook' | 'instagram',
+        accountId as string,
+        token
+      );
+      if (recentPosts && recentPosts.length > 0) {
+        const dup = await checkAlreadyPublished(
+          job.caption ?? '',
+          Array.isArray(job.media_urls) ? job.media_urls : null,
+          job.media_url ?? null,
+          async () => recentPosts
+        );
+        if (dup.duplicate) {
+          const detail = `跳過：此內容在該帳號已發布過（避免重複貼文傷害帳號權重）`;
+          await setNeedsReview(job.id, detail);
+          summary.needsReview += 1;
+          summary.results.push({
+            id: job.id,
+            platform: job.platform,
+            ok: false,
+            contentId: null,
+            error: detail,
+          });
+          continue;
+        }
       }
 
       // ── 5. 發布 ──

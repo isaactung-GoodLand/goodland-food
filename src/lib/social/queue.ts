@@ -17,6 +17,12 @@
  */
 
 import { pool } from '@/lib/db';
+// ⭐ 2026-12-26：內容去重（貼文/回應前確認是否已貼過）
+import {
+  computeContentSignature,
+  findExistingJobBySignature,
+  shortSignature,
+} from './dedup';
 
 export type PublishStatus =
   | 'draft'
@@ -98,6 +104,8 @@ export interface PublishJob {
    *   'reflect'    = 換個角度重述／自我提問
    */
   reply_style: string | null;
+  /** ⭐ 2026-12-26：內容簽章（去重用） */
+  content_signature?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -150,6 +158,27 @@ export interface CreateDraftInput {
   reply_style?: string | null;
 }
 
+/**
+ * ⭐ 2026-12-26：內容重複錯誤。
+ *
+ * 呼叫 `createDraft()` 時若發現同一平台 + 同一帳號已有相同內容 → 丟這個。
+ *
+ * 為什麼是拋錯而不是回 null：
+ *   呼叫端（排程腳本、回覆鏈）必須**明確知道**「這則被擋了」，
+ *   否則會以為建立成功 → 內容池的進度指標會錯亂。
+ */
+export class DuplicateContentError extends Error {
+  readonly existingJobId: number;
+  readonly existingStatus: string;
+
+  constructor(message: string, existingJobId: number, existingStatus: string) {
+    super(message);
+    this.name = 'DuplicateContentError';
+    this.existingJobId = existingJobId;
+    this.existingStatus = existingStatus;
+  }
+}
+
 /** 預設最大重試次數。 */
 export const DEFAULT_MAX_ATTEMPTS = 3;
 
@@ -158,7 +187,7 @@ const JOB_COLUMNS = `
   status, attempts, content_id, permalink, last_error, retryable,
   approved_at, published_at, scheduled_for, reply_to_job_id,
   media_urls, qr_code_url, content_type,
-  reply_after_seconds, reply_style,
+  reply_after_seconds, reply_style, content_signature,
   created_at, updated_at`;
 
 /** 確保佇列表存在(冪等)。 */
@@ -209,6 +238,16 @@ export async function ensurePublishTable(): Promise<void> {
     `ALTER TABLE social_publish_jobs
        ADD COLUMN IF NOT EXISTS content_type TEXT DEFAULT 'product'`
   );
+  // ⭐ 2026-12-26：內容簽章（去重用）
+  //    SHA256(正規化文字 + 媒體清單) 前 16 碼 → 貼文/回應前確認是否已貼過
+  await pool.query(
+    `ALTER TABLE social_publish_jobs
+       ADD COLUMN IF NOT EXISTS content_signature VARCHAR(16)`
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_social_jobs_signature
+       ON social_publish_jobs (platform, target_account_id, content_signature)`
+  );
   // ⭐ 2026-12-26：回覆鏈（自回串加速）
   //    reply_after_seconds = 相對主貼發布時間的延遲（90 = 90 秒自回串）
   await pool.query(
@@ -236,12 +275,46 @@ export async function ensurePublishTable(): Promise<void> {
 /** 建立一份草稿 —— 狀態一定是 draft,不會自動發。 */
 export async function createDraft(input: CreateDraftInput): Promise<PublishJob> {
   await ensurePublishTable();
+
+  // ── ⭐ 2026-12-26 去重閘門（Isaac：「在貼文及回應前先確認是否已貼過」）──
+  //
+  // 這裡是**所有** draft 建立路徑的共同入口（每日排程、週五批次、回覆鏈、手動建立）
+  // → 擋在這裡 = 一道閘門擋住所有來源。
+  //
+  // 判定基準：同一平台 + 同一目標帳號 + 相同內容簽章（正規化文字 + 媒體清單）
+  //
+  // ⚠️ 簽章用的媒體清單要**包含 media_url fallback**，但存進 DB 的 media_urls
+  //    **不能**包含它 —— 否則影片草稿的 media_urls 會被塞進影片網址
+  //    （影片不該當配圖 → 實測 video-media-keep 測試失敗）。
+  const signatureMedia = buildMediaUrls(
+    input.media_urls,
+    input.qr_code_url,
+    input.media_url
+  );
+  const storedMediaUrls = buildMediaUrls(input.media_urls, input.qr_code_url);
+  const signature = shortSignature(
+    computeContentSignature(input.caption, signatureMedia, input.media_url)
+  );
+
+  const existing = await findExistingJobBySignature(
+    input.platform,
+    input.target_account_id,
+    signature
+  );
+  if (existing) {
+    throw new DuplicateContentError(
+      `內容重複：#${existing.id}（${existing.status}）已存在相同內容，不再重複建立`,
+      existing.id,
+      existing.status
+    );
+  }
+
   const { rows } = await pool.query(
     `INSERT INTO social_publish_jobs
        (platform, target_account_id, media_path, media_url, caption, status,
         reply_to_job_id, media_urls, qr_code_url, content_type,
-        reply_after_seconds, reply_style)
-     VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7::jsonb, $8, $9, $10, $11)
+        reply_after_seconds, reply_style, content_signature)
+     VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7::jsonb, $8, $9, $10, $11, $12)
      RETURNING ${JOB_COLUMNS}`,
     [
       input.platform,
@@ -250,11 +323,12 @@ export async function createDraft(input: CreateDraftInput): Promise<PublishJob> 
       input.media_url ?? null,
       input.caption ?? '',
       input.reply_to_job_id ?? null,
-      JSON.stringify(buildMediaUrls(input.media_urls, input.qr_code_url)),
+      JSON.stringify(storedMediaUrls),
       input.qr_code_url ?? null,
       input.content_type ?? 'product',
       input.reply_after_seconds ?? null,
       input.reply_style ?? null,
+      signature,
     ]
   );
   return normalizeJob(rows[0]);

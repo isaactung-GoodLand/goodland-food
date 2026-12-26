@@ -167,11 +167,18 @@ export async function publishFacebookFeed(
   };
   if (input.link) body.link = input.link;
   if (photoIds.length > 0) {
-    // ⚠️ attached_media 是陣列物件 → GraphRequestOptions 的 body 型別只允許
-    //    純量。Graph API 接受陣列（JSON 序列化後就是標準格式），
-    //    這裡用 as 轉型放寬（實測 Meta 接受）。
+    // ⚠️⚠️ 2026-12-26 實測修正：attached_media 的正確格式是 **`media_fbid`**。
+    //
+    //    ❌ 舊寫法（會失敗）：`{ media: { image: { url: ... } } }`
+    //       → Meta 回 `(#100) Invalid keys "media" were found in param "attached_media[0]"`
+    //       → **FB 圖文貼文 100% 失敗**（之前沒有真實發布過，所以沒發現）
+    //
+    //    ✅ 實測可用：`{ media_fbid: "<photo_id>" }`
+    //       （photo_id 來自步驟 1 的 POST /{page}/photos?published=false）
+    //
+    //    ⚠️ `image: { url }` 那種寫法也不行（實測同樣回 #100）。
     body.attached_media = photoIds.map((id) => ({
-      media: { image: { url: `https://graph.facebook.com/${GRAPH_VERSION}/${id}` } },
+      media_fbid: id,
     })) as unknown as string;
   }
 
