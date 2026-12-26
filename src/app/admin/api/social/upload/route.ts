@@ -15,7 +15,10 @@
 import { NextRequest } from 'next/server';
 import { isAdminAuthorized } from '@/lib/social/publish-auth';
 import {
+  ALLOWED_IMAGE_MIME,
+  ALLOWED_VIDEO_MIME,
   MAX_IMAGE_BYTES,
+  MAX_VIDEO_BYTES,
   mediaAssetUrl,
   mimeFromFilename,
   saveMediaAsset,
@@ -44,20 +47,29 @@ export async function POST(request: NextRequest) {
   const filename =
     file.name && file.name.trim() ? file.name.trim().slice(0, 200) : 'upload';
 
-  // 先用副檔名推測型別（fallback），真正的判定在 sniffImageType()
+  // 先用副檔名推測型別（fallback），真正的判定在 sniffMediaType()
   const declaredMime = file.type || mimeFromFilename(filename) || '';
 
-  if (declaredMime && !declaredMime.startsWith('image/')) {
+  // ⭐ 2026-12-26：影片也可以上傳（Isaac 要能替換／刪除影片）
+  const isVideo = ALLOWED_VIDEO_MIME.includes(declaredMime as never);
+  const isImage = ALLOWED_IMAGE_MIME.includes(declaredMime as never);
+
+  if (declaredMime && !isVideo && !isImage) {
     return Response.json(
-      { error: `只接受圖片檔（收到 ${declaredMime}）` },
+      {
+        error: `只接受圖片（jpg/png/webp/gif）或影片（mp4）檔（收到 ${declaredMime}）`,
+      },
       { status: 400 }
     );
   }
 
-  if (file.size > MAX_IMAGE_BYTES) {
+  const maxBytes = isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+  if (file.size > maxBytes) {
     return Response.json(
       {
-        error: `圖片超過 ${Math.floor(MAX_IMAGE_BYTES / 1024 / 1024)}MB 上限（Threads 限制 8MB）`,
+        error: isVideo
+          ? `影片超過 ${Math.floor(MAX_VIDEO_BYTES / 1024 / 1024)}MB 上限`
+          : `圖片超過 ${Math.floor(MAX_IMAGE_BYTES / 1024 / 1024)}MB 上限（Threads 限制 8MB）`,
       },
       { status: 400 }
     );
@@ -74,7 +86,7 @@ export async function POST(request: NextRequest) {
     const saved = await saveMediaAsset({
       filename,
       // 實際型別由 sniff 決定，這裡傳一個合法值即可
-      mimeType: 'image/jpeg',
+      mimeType: isVideo ? 'video/mp4' : 'image/jpeg',
       data: buf,
     });
 

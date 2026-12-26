@@ -11,7 +11,11 @@
  */
 
 import { NextRequest } from 'next/server';
-import { getMediaAsset } from '@/lib/social/media-assets';
+import {
+  ALLOWED_IMAGE_MIME,
+  ALLOWED_VIDEO_MIME,
+  getMediaAsset,
+} from '@/lib/social/media-assets';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -29,6 +33,15 @@ export async function GET(
   try {
     const asset = await getMediaAsset(id);
     if (!asset) {
+      return new Response('not found', { status: 404 });
+    }
+
+    // 🔴 縱深防禦：就算 DB 裡的 mime_type 被塞了奇怪的東西，也不外送。
+    //    白名單只有圖片（jpeg/png/webp/gif）與影片（mp4）。
+    const isAllowed =
+      ALLOWED_IMAGE_MIME.includes(asset.mimeType as never) ||
+      ALLOWED_VIDEO_MIME.includes(asset.mimeType as never);
+    if (!isAllowed) {
       return new Response('not found', { status: 404 });
     }
 

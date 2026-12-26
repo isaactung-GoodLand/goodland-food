@@ -26,6 +26,8 @@ import {
 } from '@/lib/social/queue';
 import { isAdminAuthorized } from '@/lib/social/publish-auth';
 import { THREADS_TEXT_LIMIT } from '@/lib/social/publish-threads';
+// ⭐ 2026-12-26：文字長度計算（實測證實是 code points，不是 bytes）
+import { charLength } from '@/lib/social/text-length';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -78,6 +80,7 @@ export async function PATCH(
       media_urls?: string[];
       qr_code_url?: string | null;
       media_url?: string | null;
+      remove_media_url?: boolean;
     } = {};
 
     // ── 文字 ──
@@ -86,15 +89,17 @@ export async function PATCH(
 
       // ⚠️ 冪等 marker 是內部標記，不是貼文內容。
       //    queue.updateDraft() 會自己處理 marker 的保留／補回，
-      //    這裡只需要用「乾淨文字」算位元組數。
+      //    這裡只需要用「乾淨文字」算字元數。
       const clean = stripDraftMarker(body.caption);
 
-      const bytes = Buffer.byteLength(clean, 'utf8');
-      if (bytes > limit) {
+      // ⭐ 2026-12-26：算「字元數」（code points），不是 bytes。
+      //    實測 Threads 接受中文 500 字（1500 bytes）→ 官方上限是字元不是位元組。
+      const chars = charLength(clean);
+      if (chars > limit) {
         return Response.json(
           {
-            error: `文字超過 ${existing.platform} 上限（${bytes} / ${limit} bytes）`,
-            bytes,
+            error: `文字超過 ${existing.platform} 上限（${chars} / ${limit} 字元）`,
+            chars,
             limit,
           },
           { status: 409 }
@@ -155,21 +160,24 @@ export async function PATCH(
       update.qr_code_url = qr;
     }
 
+    // ── 媒體本體（media_url）──
+    //
+    // ⭐ 2026-12-26：影片**可以**放在 media_url（那就是影片本身），
+    //    但影片**不能**進 media_urls（配圖 / 輪播）。
+    //    Isaac：「影片都沒有替換和刪除功能，要加」→ 需要能換影片、刪影片。
     if (typeof body.media_url === 'string') {
       if (body.media_url && !isPublicHttpsUrl(body.media_url)) {
         return Response.json(
-          { error: `配圖網址必須是公開 https URL：${body.media_url}` },
-          { status: 400 }
-        );
-      }
-      // 🔴 影片不能當配圖（Isaac：如果是影片就不要用）
-      if (body.media_url && isVideoUrl(body.media_url)) {
-        return Response.json(
-          { error: `配圖不能是影片（Threads 輪播只吃圖片）：${body.media_url}` },
+          { error: `媒體網址必須是公開 https URL：${body.media_url}` },
           { status: 400 }
         );
       }
       update.media_url = body.media_url || null;
+    }
+
+    // ── 明確要求刪除影片 ──
+    if (body.remove_media_url === true) {
+      update.remove_media_url = true;
     }
 
     if (Object.keys(update).length === 0) {
@@ -181,7 +189,7 @@ export async function PATCH(
     return Response.json({
       ok: true,
       job: updated,
-      caption_bytes: Buffer.byteLength(stripDraftMarker(updated.caption ?? ''), 'utf8'),
+      caption_chars: charLength(stripDraftMarker(updated.caption ?? '')),
     });
   } catch (e) {
     console.error(`[social/publish] PATCH ${id} 失敗: ${String(e)}`);

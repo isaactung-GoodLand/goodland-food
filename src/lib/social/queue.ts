@@ -83,6 +83,21 @@ export interface PublishJob {
    *    作為 reply_to_id（Threads 官方參數）。
    */
   reply_to_job_id: number | null;
+  /**
+   * ⭐ 2026-12-26：回覆延遲秒數（相對主貼**發布**時間）。
+   *
+   *   90  = 發布後 90 秒自回串（playbook §2.3：串深度直接翻倍）
+   *   1800 = 發布後 30 分鐘再回一則（playbook §6：前 30 分鐘守著互動）
+   *
+   *   NULL = 主貼或非延遲回覆。
+   */
+  reply_after_seconds: number | null;
+  /**
+   * ⭐ 2026-12-26：回覆的敘事角色（決定用哪組模板產生文案）。
+   *   'supplement' = 補充主文沒說完的
+   *   'reflect'    = 換個角度重述／自我提問
+   */
+  reply_style: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -124,6 +139,15 @@ export interface CreateDraftInput {
    * ⚠️ 2026-12-25 新增。
    */
   reply_to_job_id?: number | null;
+  /**
+   * ⭐ 2026-12-26：回覆延遲秒數（相對主貼發布時間）。
+   *   90 = 發布後 90 秒；1800 = 發布後 30 分鐘。
+   */
+  reply_after_seconds?: number | null;
+  /**
+   * ⭐ 2026-12-26：回覆敘事角色（'supplement' | 'reflect'）。
+   */
+  reply_style?: string | null;
 }
 
 /** 預設最大重試次數。 */
@@ -134,6 +158,7 @@ const JOB_COLUMNS = `
   status, attempts, content_id, permalink, last_error, retryable,
   approved_at, published_at, scheduled_for, reply_to_job_id,
   media_urls, qr_code_url, content_type,
+  reply_after_seconds, reply_style,
   created_at, updated_at`;
 
 /** 確保佇列表存在(冪等)。 */
@@ -184,6 +209,20 @@ export async function ensurePublishTable(): Promise<void> {
     `ALTER TABLE social_publish_jobs
        ADD COLUMN IF NOT EXISTS content_type TEXT DEFAULT 'product'`
   );
+  // ⭐ 2026-12-26：回覆鏈（自回串加速）
+  //    reply_after_seconds = 相對主貼發布時間的延遲（90 = 90 秒自回串）
+  await pool.query(
+    `ALTER TABLE social_publish_jobs
+       ADD COLUMN IF NOT EXISTS reply_after_seconds INTEGER`
+  );
+  await pool.query(
+    `ALTER TABLE social_publish_jobs
+       ADD COLUMN IF NOT EXISTS reply_style TEXT`
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_social_publish_jobs_reply_to
+       ON social_publish_jobs (reply_to_job_id)`
+  );
   await pool.query(
     `CREATE INDEX IF NOT EXISTS idx_social_publish_jobs_type_sched
        ON social_publish_jobs (content_type, scheduled_for)`
@@ -200,8 +239,9 @@ export async function createDraft(input: CreateDraftInput): Promise<PublishJob> 
   const { rows } = await pool.query(
     `INSERT INTO social_publish_jobs
        (platform, target_account_id, media_path, media_url, caption, status,
-        reply_to_job_id, media_urls, qr_code_url, content_type)
-     VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7::jsonb, $8, $9)
+        reply_to_job_id, media_urls, qr_code_url, content_type,
+        reply_after_seconds, reply_style)
+     VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7::jsonb, $8, $9, $10, $11)
      RETURNING ${JOB_COLUMNS}`,
     [
       input.platform,
@@ -213,6 +253,8 @@ export async function createDraft(input: CreateDraftInput): Promise<PublishJob> 
       JSON.stringify(buildMediaUrls(input.media_urls, input.qr_code_url)),
       input.qr_code_url ?? null,
       input.content_type ?? 'product',
+      input.reply_after_seconds ?? null,
+      input.reply_style ?? null,
     ]
   );
   return normalizeJob(rows[0]);
@@ -263,6 +305,11 @@ export function normalizeJob(row: Record<string, unknown>): PublishJob {
     media_urls: mediaUrls,
     qr_code_url: row.qr_code_url ? String(row.qr_code_url) : null,
     content_type: row.content_type ? String(row.content_type) : 'product',
+    reply_after_seconds:
+      row.reply_after_seconds === null || row.reply_after_seconds === undefined
+        ? null
+        : Number(row.reply_after_seconds),
+    reply_style: row.reply_style ? String(row.reply_style) : null,
   };
 }
 
@@ -395,6 +442,21 @@ export interface UpdateDraftInput {
   qr_code_url?: string | null;
   /** 新的單圖 media_url（相容舊欄位）。給 null 代表不改。 */
   media_url?: string | null;
+  /**
+   * ⭐ 2026-12-26：明確要求移除媒體（影片）。
+   *
+   * 為什麼需要這個旗標：
+   *   影片草稿的 media_urls 本來就是空的（影片不當配圖），
+   *   所以「同步 media_url = media_urls[0]」這條規則對影片草稿會把
+   *   **影片本身清掉** → 貼文發不出去。
+   *   → 預設行為改成「影片時不動 media_url」（保護）。
+   *
+   *   但 Isaac 要求審核台能「刪除影片」→ 需要一條**明確**的路徑。
+   *   這個旗標就是那條路徑：只在使用者按下「刪除影片」時才傳 true。
+   *
+   * ⚠️ 設為 true 會把 media_url 清成 null → 該草稿變成純文字貼文。
+   */
+  remove_media_url?: boolean;
 }
 
 /**
@@ -492,6 +554,13 @@ export async function updateDraft(
   if (input.media_url !== undefined && input.media_url !== null) {
     push('media_url', input.media_url);
   }
+  // ⭐ 2026-12-26：明確要求移除影片（審核台的「刪除影片」按鈕）。
+  //    只有這裡才會把 media_url 清成 null。
+  //    順序上放在最後 → 若同時有 media_url 與 remove_media_url，
+  //    刪除優先（使用者明確按了刪除）。
+  if (input.remove_media_url === true) {
+    push('media_url', null);
+  }
 
   if (sets.length === 0) {
     // 沒有要改的欄位 → 原樣回傳（不做多餘寫入）
@@ -587,12 +656,34 @@ export async function claimDue(
   // 組出 WHERE 子句與參數清單。
   // 平台白名單與 target 前綴都必須以參數展開,不能字串拼接。
   const conditions: string[] = [
-    `status = 'approved'`,
-    `attempts < max_attempts`,
+    `j.status = 'approved'`,
+    `j.attempts < j.max_attempts`,
     // 定時發布：只取排程時間已到的 job。
     // 沒有這行的話，核准後會立刻發布，「排程」形同虛設。
     // scheduled_for 為 NULL 的（沒有指定時間）視為立即可發。
-    `(scheduled_for IS NULL OR scheduled_for <= NOW())`,
+    `(j.scheduled_for IS NULL OR j.scheduled_for <= NOW())`,
+    // ⚠️ 2026-12-26：延遲回覆（reply_after_seconds）不能用 scheduled_for 判斷。
+    //    回覆的「該發時間」= **主貼發布時間** + delay。
+    //    主貼還沒發布 → 這筆回覆不能發（沒有 reply_to_id 可用）。
+    //    → 排除掉主貼尚未 published 的回覆。
+    //
+    // ⚠️ 關鍵：reply_after_seconds 一定要寫成 `j.reply_after_seconds`。
+    //    不加前綴時 Postgres 會把它解析成**內層**表的欄位
+    //    （parent 的 reply_after_seconds 是 NULL）→ 整個條件變 NULL → 永遠不成立。
+    `
+      j.reply_after_seconds IS NULL
+      OR (
+        j.reply_to_job_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM social_publish_jobs parent
+           WHERE parent.id = j.reply_to_job_id
+             AND parent.status = 'published'
+             AND parent.published_at IS NOT NULL
+             AND parent.published_at
+                 + make_interval(secs => j.reply_after_seconds) <= NOW()
+        )
+      )
+    `,
   ];
   const params: unknown[] = [];
   let nextParam = 2; // $1 一律是 limit
@@ -600,13 +691,13 @@ export async function claimDue(
   if (platformFilter) {
     const names = [...platformFilter];
     const placeholders = names.map((_, i) => `$${nextParam + i}`).join(', ');
-    conditions.push(`platform IN (${placeholders})`);
+    conditions.push(`j.platform IN (${placeholders})`);
     params.push(...names);
     nextParam += names.length;
   }
 
   if (targetPrefix !== undefined) {
-    conditions.push(`target_account_id LIKE $${nextParam}`);
+    conditions.push(`j.target_account_id LIKE $${nextParam}`);
     params.push(`${targetPrefix}%`);
     nextParam += 1;
   }
@@ -615,9 +706,9 @@ export async function claimDue(
     `UPDATE social_publish_jobs
         SET status = 'publishing', attempts = attempts + 1, updated_at = NOW()
       WHERE id IN (
-        SELECT id FROM social_publish_jobs
+        SELECT j.id FROM social_publish_jobs j
          WHERE ${conditions.join(' AND ')}
-         ORDER BY created_at
+         ORDER BY j.created_at
          LIMIT $1
          FOR UPDATE SKIP LOCKED
       )

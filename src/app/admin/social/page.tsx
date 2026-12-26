@@ -11,8 +11,8 @@
  *   - 排定時間不得早於當下（後端會擋，前端也擋）
  *
  * ⭐ 2026-12-26 升級：可編輯
- *   - 貼文文字可直接改（textarea），即時顯示 bytes 計數
- *     （Threads 上限 500 bytes；中文字 3 bytes、emoji 4 bytes）
+ *   - 貼文文字可直接改（textarea），即時顯示字元計數
+ *     （Threads 上限 500 字元 —— 2026-12-26 實測確認是 code points，不是 bytes）
  *   - 配圖可「替換」（上傳新圖）、「刪除」、「左右調順序」
  *   - QR Code 固定在最後一張，可單獨替換
  *   - 改完要按「儲存修改」才會寫進 DB；未儲存前不影響核准
@@ -26,8 +26,8 @@ interface DraftJob {
   target_account_id: string;
   caption: string;
   /** 實際會發出去的位元組數（已剝掉排程 marker） */
-  caption_bytes: number;
-  /** 該平台文字上限（bytes） */
+  caption_chars: number;
+  /** 該平台文字上限（字元） */
   text_limit: number;
   media_url: string | null;
   media_path: string | null;
@@ -49,6 +49,14 @@ interface EditState {
   /** 輪播圖（不含 QR） */
   images: string[];
   qr: string | null;
+  /**
+   * ⭐ 2026-12-26：影片（獨立於配圖）。
+   *
+   *   影片**不進配圖**（Threads 輪播只吃圖片）→ 不在 images 裡。
+   *   但 Isaac 要求能「替換 / 刪除影片」→ 需要獨立欄位。
+   *   null = 這則草稿沒有影片。
+   */
+  video: string | null;
 }
 
 const PLATFORM_LABEL: Record<string, string> = {
@@ -85,8 +93,15 @@ function toLocalInput(iso: string | null): string {
   return new Date(d.getTime() - offset).toISOString().slice(0, 16);
 }
 
-/** UTF-8 位元組數（Threads 用 bytes 算字數，中文 3 bytes） */
-function byteLen(s: string): number {
+/**
+ * 字元數（code points）。
+ *
+ * ⭐ 2026-12-26：原本用 Buffer.byteLength() → 中文 500 字算成 1500，
+ *    遠超 500 上限 → 所有草稿都被標成「超標」且核准被擋。
+ *    實測（scripts/probe-threads-text-limit.ts）：Threads 接受中文 500 字
+ *    （1500 bytes）→ 上限是 500 個字元。
+ */
+function charLen(s: string): number {
   return new TextEncoder().encode(s).length;
 }
 
@@ -102,7 +117,12 @@ function effectiveImages(job: DraftJob): string[] {
     if (u && u.trim() && !list.includes(u.trim())) list.push(u.trim());
   };
   for (const u of job.media_urls ?? []) push(u);
-  if (list.length === 0) push(job.media_url);
+  // ⚠️ media_url 可能是**影片**（Facebook 短影音）。
+  //    影片不當配圖 → 不能混進配圖清單，
+  //    否則儲存時會把影片網址送進 media_urls → 後端拒絕（400）。
+  if (list.length === 0 && job.media_url && !isVideoUrl(job.media_url)) {
+    push(job.media_url);
+  }
   push(job.qr_code_url);
   return list;
 }
@@ -182,7 +202,13 @@ export default function SocialDraftsPage() {
       for (const j of list) {
         const { images, qr } = splitImages(j);
         // ⚠️ 顯示時剝掉內部 marker（那是排程用的，不是貼文內容）
-        nextEdits[j.id] = { caption: displayCaption(j.caption), images, qr };
+        nextEdits[j.id] = {
+          caption: displayCaption(j.caption),
+          images,
+          qr,
+          // ⭐ 2026-12-26：影片獨立於配圖（影片不當配圖，但可替換／刪除）
+          video: j.media_url && isVideoUrl(j.media_url) ? j.media_url : null,
+        };
       }
       setEdits(nextEdits);
     } catch (e: any) {
@@ -204,7 +230,7 @@ export default function SocialDraftsPage() {
         return jobs.filter((j) => j.content_type === 'product');
       case 'over_limit':
         return jobs.filter(
-          (j) => j.text_limit > 0 && j.caption_bytes > j.text_limit
+          (j) => j.text_limit > 0 && j.caption_chars > j.text_limit
         );
       default:
         return jobs;
@@ -217,7 +243,7 @@ export default function SocialDraftsPage() {
       culture: jobs.filter((j) => j.content_type === 'culture').length,
       product: jobs.filter((j) => j.content_type === 'product').length,
       over_limit: jobs.filter(
-        (j) => j.text_limit > 0 && j.caption_bytes > j.text_limit
+        (j) => j.text_limit > 0 && j.caption_chars > j.text_limit
       ).length,
     }),
     [jobs]
@@ -241,7 +267,11 @@ export default function SocialDraftsPage() {
       if (e.caption !== displayCaption(job.caption)) return true;
       if (e.qr !== qr) return true;
       if (e.images.length !== images.length) return true;
-      return e.images.some((u, i) => u !== images[i]);
+      if (e.images.some((u, i) => u !== images[i])) return true;
+      // ⭐ 影片變動也算未儲存
+      const serverVideo =
+        job.media_url && isVideoUrl(job.media_url) ? job.media_url : null;
+      return (e.video ?? null) !== serverVideo;
     },
     [edits]
   );
@@ -251,10 +281,10 @@ export default function SocialDraftsPage() {
     const e = edits[job.id];
     if (!e) return;
 
-    const bytes = byteLen(e.caption);
-    if (job.text_limit > 0 && bytes > job.text_limit) {
+    const chars = charLen(e.caption);
+    if (job.text_limit > 0 && chars > job.text_limit) {
       setError(
-        `草稿 #${job.id} 的文字是 ${bytes} bytes，超過 ${job.platform} 上限 ${job.text_limit} bytes —— 請先縮短再儲存`
+        `草稿 #${job.id} 的文字是 ${chars} 字元，超過 ${job.platform} 上限 ${job.text_limit} 字元 —— 請先縮短再儲存`
       );
       return;
     }
@@ -269,6 +299,12 @@ export default function SocialDraftsPage() {
           caption: e.caption,
           media_urls: e.images,
           qr_code_url: e.qr,
+          // ⭐ 影片：有值 → 換成新影片；null 且原本有 → 明確要求移除
+          ...(e.video
+            ? { media_url: e.video }
+            : job.media_url && isVideoUrl(job.media_url)
+              ? { remove_media_url: true }
+              : {}),
         }),
       });
       const data = await r.json();
@@ -281,11 +317,17 @@ export default function SocialDraftsPage() {
     }
   };
 
-  /** 上傳圖片（替換某一張，或新增到輪播） */
-  const uploadImage = async (
+  /**
+   * ⭐ 2026-12-26：上傳媒體（圖片或影片）。
+   *
+   * target.kind = 'video' → 這是影片的替換（不是配圖）
+   * target.kind = 'carousel' → 輪播圖的替換／新增
+   * target.kind = 'qr' → 賣場 QR Code
+   */
+  const uploadMedia = async (
     job: DraftJob,
     file: File,
-    target: { kind: 'carousel'; index: number } | { kind: 'qr' }
+    target: { kind: 'carousel'; index: number } | { kind: 'qr' } | { kind: 'video' }
   ) => {
     setUploadingId(job.id);
     setError(null);
@@ -304,6 +346,9 @@ export default function SocialDraftsPage() {
 
       if (target.kind === 'qr') {
         setEdit(job.id, { qr: data.url });
+      } else if (target.kind === 'video') {
+        // ⭐ 影片獨立於配圖
+        setEdit(job.id, { video: data.url });
       } else {
         const images = [...e.images];
         if (target.index < 0 || target.index >= images.length) {
@@ -323,7 +368,7 @@ export default function SocialDraftsPage() {
   /** 觸發檔案選擇框 */
   const pickFile = (
     job: DraftJob,
-    target: { kind: 'carousel'; index: number } | { kind: 'qr' }
+    target: { kind: 'carousel'; index: number } | { kind: 'qr' } | { kind: 'video' }
   ) => {
     const input = fileInputs.current[job.id];
     if (!input) return;
@@ -334,7 +379,9 @@ export default function SocialDraftsPage() {
 
   /** 從 input 的 dataset 讀出目標（要替換哪一張） */
   const readTarget = useCallback(
-    (job: DraftJob): { kind: 'carousel'; index: number } | { kind: 'qr' } | null => {
+    (
+      job: DraftJob
+    ): { kind: 'carousel'; index: number } | { kind: 'qr' } | { kind: 'video' } | null => {
       const raw = fileInputs.current[job.id]?.dataset.target;
       if (!raw) return null;
       try {
@@ -354,7 +401,20 @@ export default function SocialDraftsPage() {
     const file = ev.target.files?.[0];
     const target = readTarget(job);
     if (!file || !target) return;
-    await uploadImage(job, file, target);
+    await uploadMedia(job, file, target);
+  };
+
+  /**
+   * ⭐ 2026-12-26：刪除影片。
+   *
+   * 影片是草稿的媒體本體（media_url），刪掉後這則變成純文字貼文。
+   * → 編輯狀態把 video 設成 null，儲存時用 remove_media_url 明確告知後端。
+   */
+  const removeVideo = (job: DraftJob) => {
+    if (!confirm('確定要移除這則草稿的影片嗎？\n\n移除後這則會變成純文字貼文。')) {
+      return;
+    }
+    setEdit(job.id, { video: null });
   };
 
   const approve = async (job: DraftJob) => {
@@ -507,8 +567,8 @@ export default function SocialDraftsPage() {
               const uploading = uploadingId === job.id;
               const e = edits[job.id];
               const dirty = isDirty(job);
-              const bytes = e ? byteLen(e.caption) : job.caption_bytes;
-              const over = job.text_limit > 0 && bytes > job.text_limit;
+              const chars = e ? charLen(e.caption) : job.caption_chars;
+              const over = job.text_limit > 0 && chars > job.text_limit;
               /**
                * ⚠️ 審核台只顯示 draft（API 層已過濾 rejected 的系統清退殘留），
                *    所以這裡每一筆都是「還能核准」的 → 超標就是真的要擋。
@@ -573,7 +633,7 @@ export default function SocialDraftsPage() {
                             : 'text-gray-500'
                         }
                       >
-                        {bytes} / {job.text_limit || '∞'} bytes
+                        {chars} / {job.text_limit || '∞'} 字元
                         {over && ' ← 超過上限，無法核准'}
                       </span>
                     </div>
@@ -591,7 +651,7 @@ export default function SocialDraftsPage() {
                       placeholder="貼文文字…"
                     />
                     <p className="mt-1 text-xs text-gray-500">
-                      ⚠️ 中文字 3 bytes、emoji 4 bytes —— 500 bytes 大約只有 166 個中文字。
+                      ⚠️ 2026-12-26 實測：Threads 的 500 是「字元」不是「位元組」——中文可放滿 500 字。
                       超過上限會被擋下（不會自動截斷）。
                     </p>
                   </div>
@@ -603,9 +663,9 @@ export default function SocialDraftsPage() {
                         配圖（{images.length + (qr ? 1 : 0)} 張，依序發布）
                       </span>
                       {images.some((u) => isVideoUrl(u)) ? (
-                        /* 影片草稿 → 不提供加圖（影片就是全部內容） */
+                        /* 影片不進配圖（下方影片區塊可替換／刪除） */
                         <span className="text-[10px] text-gray-500">
-                          影片草稿不提供換圖
+                          影片不當配圖（見下方影片區塊）
                         </span>
                       ) : (
                         <button
@@ -618,13 +678,70 @@ export default function SocialDraftsPage() {
                       )}
                     </div>
 
-                    {images.length === 0 && !qr && (
+                    {images.length === 0 && !qr && !e.video && (
                       <p className="rounded border border-dashed border-gray-300 p-4 text-center text-xs text-gray-500">
-                        {job.media_url && isVideoUrl(job.media_url)
-                          ? '影片草稿（影片不當配圖，不提供換圖）'
-                          : '沒有配圖（純文字貼文）'}
+                        沒有配圖（純文字貼文）
                       </p>
                     )}
+
+                    {/* ⭐ 2026-12-26：影片區塊（可替換／可刪除）*/}
+                    {/*   影片獨立於配圖 —— 不進輪播、不排序， */}
+                    {/*   但 Isaac 要求能換影片、刪影片。*/}
+                    <div className="mb-3 rounded border border-purple-200 bg-purple-50 p-2">
+                      <div className="mb-1.5 flex items-center justify-between text-xs">
+                        <span className="font-medium text-purple-800">
+                          影片{'(影片不當配圖，但可替換或刪除)'}
+                        </span>
+                        <button
+                          onClick={() => pickFile(job, { kind: 'video' })}
+                          disabled={uploading}
+                          className="rounded border border-purple-300 bg-white px-2 py-1 text-xs font-medium text-purple-800 hover:bg-purple-100 disabled:opacity-50"
+                        >
+                          {e.video ? '替換影片' : '+ 上傳影片'}
+                        </button>
+                      </div>
+
+                      {e.video ? (
+                        <div className="flex items-center gap-3">
+                          <a
+                            href={e.video}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="block"
+                            title={`影片：${e.video}`}
+                          >
+                            <video
+                              src={e.video}
+                              className="h-28 rounded bg-gray-200"
+                              muted
+                              playsInline
+                              preload="metadata"
+                            />
+                          </a>
+                          <div className="flex flex-col gap-1">
+                            <button
+                              onClick={() => pickFile(job, { kind: 'video' })}
+                              disabled={uploading}
+                              className="rounded bg-purple-600 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-purple-700 disabled:opacity-50"
+                            >
+                              替換
+                            </button>
+                            <button
+                              onClick={() => removeVideo(job)}
+                              className="rounded bg-red-600 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-red-700"
+                            >
+                              刪除
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-purple-700">
+                          {job.media_url && isVideoUrl(job.media_url)
+                            ? '這則原本有影片（已標記為待刪除，儲存後生效）'
+                            : '這則草稿沒有影片'}
+                        </p>
+                      )}
+                    </div>
 
                     <div className="flex flex-wrap gap-3">
                       {images.map((u, i) => {
@@ -779,7 +896,7 @@ export default function SocialDraftsPage() {
                       fileInputs.current[job.id] = el;
                     }}
                     type="file"
-                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    accept="image/jpeg,image/png,image/webp,image/gif,video/mp4"
                     className="hidden"
                     onChange={(ev) => onFileChosen(job, ev)}
                   />

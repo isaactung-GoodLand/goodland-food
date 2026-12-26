@@ -1,5 +1,5 @@
 /**
- * 社群審核台：圖片素材儲存
+ * 社群審核台：素材儲存（圖片 + 影片）
  *
  * 為什麼圖片存 Neon 而不是 public/ 或 Vercel Blob
  * ---------------------------------------------
@@ -12,17 +12,22 @@
  * 對外怎麼取圖
  * ------------
  * 素材本體不放 public/，而是走一支 route：
- *   GET /api/social/media/<id>  →  回傳 image bytes
+ *   GET /api/social/media/<id>  →  回傳媒體 bytes
  * 網址形如：
  *   https://goodland-food.vercel.app/api/social/media/42
  * 這是**公開**網址（Meta 端要自己去抓圖，所以不能擋在 admin session 後面）。
  *
  * 🔴 公開 route 的安全邊界（不可放寬）
- *   - 只接受 image/* 的白名單 MIME（jpeg/png/webp/gif）
- *   - 檔案大小上限 8MB（Threads 官方圖片上限）
+ *   - 只接受白名單 MIME（圖片：jpeg/png/webp/gif；影片：mp4）
+ *   - 檔案大小上限（圖片 8MB = Threads 官方上限；影片另設）
  *   - 回應帶 `X-Content-Type-Options: nosniff`
  *     → 就算有人塞 HTML，也不能被瀏覽器當成網頁執行
  *   - 不用原始檔名組網址（只用 id）→ 無路徑穿越
+ *
+ * ⭐ 2026-12-26：加上影片支援。
+ *   Isaac 要求審核台要能「替換 / 刪除影片」。
+ *   影片**不當配圖**（不進 media_urls、不排序），
+ *   但可以被單獨替換或移除 —— 那是草稿的 media_url 欄位。
  */
 
 import { pool } from '@/lib/db';
@@ -35,18 +40,34 @@ export const ALLOWED_IMAGE_MIME = [
   'image/gif',
 ] as const;
 
+/** 允許的影片 MIME 白名單。 */
+export const ALLOWED_VIDEO_MIME = ['video/mp4'] as const;
+
 export type AllowedImageMime = (typeof ALLOWED_IMAGE_MIME)[number];
+export type AllowedVideoMime = (typeof ALLOWED_VIDEO_MIME)[number];
+export type AllowedMediaMime = AllowedImageMime | AllowedVideoMime;
 
 /** 單檔大小上限（Threads 官方圖片上限 8MB）。 */
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
+/**
+ * 影片大小上限。
+ *
+ * ⚠️ 影片比圖片大很多。Threads/Facebook 對影片沒有 8MB 這種小上限，
+ *    但 Neon 的單欄是 bytea（上限 ~1GB）→ 這裡設一個務實的 50MB 閘門，
+ *    避免單筆素材塞爆資料庫。
+ *    Facebook 官方影片上限是 4GB，但實務上 50MB 對短影音綽綽有餘。
+ */
+export const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
+
 /** 檔案副檔名 → MIME 的對應（給沒有 content-type 的上傳）。 */
-const EXT_TO_MIME: Record<string, AllowedImageMime> = {
+const EXT_TO_MIME: Record<string, AllowedMediaMime> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   png: 'image/png',
   webp: 'image/webp',
   gif: 'image/gif',
+  mp4: 'video/mp4',
 };
 
 /** 確保素材表存在（冪等）。 */
@@ -73,7 +94,7 @@ export async function ensureMediaAssetTable(): Promise<void> {
  * ⚠️ 真正的判定權重交給 sniffImageType()（看 magic number）。
  *    副檔名只是在上傳端沒給 content-type 時的線索。
  */
-export function mimeFromFilename(filename: string): AllowedImageMime | null {
+export function mimeFromFilename(filename: string): AllowedMediaMime | null {
   const m = /\.([a-z0-9]+)$/i.exec(filename.trim());
   if (!m) return null;
   const ext = m[1].toLowerCase();
@@ -81,14 +102,23 @@ export function mimeFromFilename(filename: string): AllowedImageMime | null {
 }
 
 /**
- * 嗅探圖片真實型別（看 magic number，不看副檔名）。
+ * 嗅探媒體真實型別（看 magic number，不看副檔名）。
  *
  * 為什麼要 sniff：使用者可以上傳副檔名是 .png 但內容是 HTML 的檔案。
  * 就算我們設定了 Content-Type，瀏覽器與 Meta 的抓取端仍可能 sniff 內容。
- * → 用 magic number 判斷「這真的是不是圖片」，不是圖片就拒收。
+ * → 用 magic number 判斷「這真的是不是圖片／影片」，不是就拒收。
+ *
+ * ⭐ 2026-12-26：加上影片（mp4）。
+ *   MP4 的 ftyp box 在檔頭第 4–7 個位元組是 "ftyp"，
+ *   第 8–11 個位元組是品牌（isom / mp42 / mp41 / qt  等）。
  */
-export function sniffImageType(buf: Buffer): AllowedImageMime | null {
+export function sniffMediaType(buf: Buffer): AllowedMediaMime | null {
   if (buf.length < 12) return null;
+
+  // MP4 / QuickTime：offset 4 = "ftyp"
+  if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    return 'video/mp4';
+  }
 
   // JPEG: FF D8 FF
   if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
@@ -122,9 +152,15 @@ export function sniffImageType(buf: Buffer): AllowedImageMime | null {
   return null;
 }
 
+/**
+ * 舊名相容（有些地方用 sniffImageType）。
+ * @deprecated 用 sniffMediaType —— 它也會認影片。
+ */
+export const sniffImageType = sniffMediaType;
+
 export interface SaveAssetInput {
   filename: string;
-  mimeType: AllowedImageMime;
+  mimeType: AllowedMediaMime;
   data: Buffer;
 }
 
@@ -146,18 +182,25 @@ export async function saveMediaAsset(
   await ensureMediaAssetTable();
 
   if (input.data.length === 0) {
-    throw new Error('圖片內容為空');
+    throw new Error('媒體內容為空');
   }
-  if (input.data.length > MAX_IMAGE_BYTES) {
+  if (input.data.length > MAX_VIDEO_BYTES) {
     throw new Error(
-      `圖片超過 ${Math.floor(MAX_IMAGE_BYTES / 1024 / 1024)}MB 上限（Threads 限制 8MB）`
+      `檔案超過 ${Math.floor(MAX_VIDEO_BYTES / 1024 / 1024)}MB 上限`
     );
   }
 
   // 用 sniff 結果覆蓋宣稱的型別 → 副檔名說了算不算數
-  const sniffed = sniffImageType(input.data);
+  const sniffed = sniffMediaType(input.data);
   if (!sniffed) {
-    throw new Error('檔案不是可辨識的圖片格式（jpg / png / webp / gif）');
+    throw new Error(
+      '檔案不是可辨識的媒體格式（圖片：jpg / png / webp / gif；影片：mp4）'
+    );
+  }
+  if (sniffed.startsWith('image/') && input.data.length > MAX_IMAGE_BYTES) {
+    throw new Error(
+      `圖片超過 ${Math.floor(MAX_IMAGE_BYTES / 1024 / 1024)}MB 上限（Threads 限制 8MB）`
+    );
   }
 
   const { rows } = await pool.query(

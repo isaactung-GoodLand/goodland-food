@@ -26,6 +26,8 @@ import { NextRequest } from 'next/server';
 import { listJobs } from '@/lib/social/queue';
 import { isAdminAuthorized } from '@/lib/social/publish-auth';
 import { THREADS_TEXT_LIMIT } from '@/lib/social/publish-threads';
+// ⭐ 2026-12-26：文字長度計算（實測證實是 code points，不是 bytes）
+import { charLength } from '@/lib/social/text-length';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -33,12 +35,19 @@ export const dynamic = 'force-dynamic';
 /** 排程冪等 marker（內部標記，顯示時要剝掉）。 */
 const DRAFT_MARKER = '[TH]';
 
-/** 剝掉 marker 後的位元組數（= 實際會發出去的量）。 */
-function captionBytes(caption: string): number {
+/**
+ * 剝掉 marker 後的字元數（= 實際會發出去的量）。
+ *
+ * ⭐ 2026-12-26：原本用 Buffer.byteLength() → 中文 500 字會算成 1500，
+ *    遠超 500 上限 → 所有草稿都被標成「超標」。
+ *    實測（scripts/probe-threads-text-limit.ts）Threads 接受中文 500 字
+ *    → 規則是 code points，不是 bytes。
+ */
+function captionChars(caption: string): number {
   const stripped = caption.startsWith(DRAFT_MARKER)
     ? caption.slice(DRAFT_MARKER.length).replace(/^\s+/, '')
     : caption;
-  return Buffer.byteLength(stripped, 'utf8');
+  return charLength(stripped);
 }
 
 export async function GET(request: NextRequest) {
@@ -56,10 +65,14 @@ export async function GET(request: NextRequest) {
       platform: j.platform,
       target_account_id: j.target_account_id,
       caption: j.caption ?? '',
-      /** 實際會發出去的位元組數（已剝掉排程 marker） */
-      caption_bytes: captionBytes(j.caption ?? ''),
-      /** 該平台的文字上限（bytes），0 = 不限 */
+      /** 實際會發出去的字元數（已剝掉排程 marker） */
+      caption_chars: captionChars(j.caption ?? ''),
+      /** 該平台的文字上限（字元），0 = 不限 */
       text_limit: j.platform === 'threads' ? THREADS_TEXT_LIMIT : 2200,
+      /** ⭐ 2026-12-26：回覆鏈資訊（reply = 自回串） */
+      reply_to_job_id: j.reply_to_job_id ?? null,
+      reply_after_seconds: j.reply_after_seconds ?? null,
+      reply_style: j.reply_style ?? null,
       media_url: j.media_url ?? null,
       media_path: j.media_path ?? null,
       /** ⭐ 多圖輪播（順序 = 輪播順序） */
@@ -82,7 +95,7 @@ export async function GET(request: NextRequest) {
         culture: jobs.filter((j) => j.content_type === 'culture').length,
         product: jobs.filter((j) => j.content_type === 'product').length,
         over_limit: jobs.filter(
-          (j) => j.text_limit > 0 && j.caption_bytes > j.text_limit
+          (j) => j.text_limit > 0 && j.caption_chars > j.text_limit
         ).length,
       },
     });

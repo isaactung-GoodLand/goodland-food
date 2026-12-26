@@ -45,6 +45,8 @@ import {
   scrubToken,
   graphFetch,
 } from '@/lib/social/graph';
+// ⭐ 2026-12-26：文字長度計算（實測證實是 code points，不是 bytes）
+import { truncateToChars } from '@/lib/social/text-length';
 
 export interface ThreadsPublishInput {
   /** Threads 帳號 id（不是 Page id） */
@@ -154,26 +156,25 @@ export function isPublicHttpsUrl(url: string): boolean {
 /**
  * 截斷文案到 Threads 上限。
  *
- * 官方說明：字數限制 500，**以 UTF-8 bytes 計算**。
- * 這代表一個 emoji（4 bytes）會吃掉 4 個額度，
- * 所以這裡用 Buffer.byteLength() 判定，而不是 JS 的 string.length。
- * 截斷時不切斷 surrogate pair（避免產生半個 emoji 的亂碼）。
+ * ⭐ 2026-12-26 修正：**原本用 Buffer.byteLength() 算長度是錯的。**
+ *
+ *    官方文件說「500 characters」，但同一頁又說「emoji 按 UTF-8 bytes 算」——
+ *    照 bytes 實作會讓中文貼文被砍到 166 字（3 倍嚴苛），
+ *    而且**發布時會自動截斷** → 內容被腰斬還不會報錯。
+ *
+ *    實測（scripts/probe-threads-text-limit.ts，只建立容器不發布）：
+ *      中文 500 字 ✅ / 501 字 ❌ → 中文 1 字 = 1 字元
+ *      😀 × 500 ✅ / × 501 ❌    → 單 code point emoji = 1
+ *      🇹🇼 × 250 ✅ / × 251 ❌   → 國旗（2 cp）= 1
+ *      👨‍👩‍👧 × 250 ❌（1250 cp）  → ZWJ 序列不合併，算 5
+ *      ❤️ × 500 ❌（1000 cp）    → 變色 selector 算 2
+ *    錯誤訊息：「Param text must be at most 500 characters long.」
+ *
+ *    → 規則是 **code points 計數**（Array.from 的長度）。
+ *    與 Instagram 的 truncateCaption() 同一套。
  */
 export function truncateThreadsText(text: string): { text: string; truncated: boolean } {
-  const src = text ?? '';
-  if (Buffer.byteLength(src, 'utf8') <= THREADS_TEXT_LIMIT) {
-    return { text: src, truncated: false };
-  }
-  const chars = Array.from(src);
-  let out = '';
-  let bytes = 0;
-  for (const ch of chars) {
-    const size = Buffer.byteLength(ch, 'utf8');
-    if (bytes + size > THREADS_TEXT_LIMIT) break;
-    bytes += size;
-    out += ch;
-  }
-  return { text: out, truncated: true };
+  return truncateToChars(text, THREADS_TEXT_LIMIT);
 }
 
 function fail(

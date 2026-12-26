@@ -184,22 +184,25 @@ describe('publishThreadsPost', () => {
     const res = await publishThreadsPost({ ...baseInput, text: '字'.repeat(600) });
 
     expect(res.ok).toBe(true);
-    // 上限以 UTF-8 bytes 計 → 500 個中文字 = 1500 bytes，只能留 166 個字
-    expect(Buffer.byteLength(calls[0].body.text as string, 'utf8')).toBeLessThanOrEqual(
+    // ⭐ 2026-12-26 實測確認：上限是 500 個 **code points**（不是 bytes）。
+    //    中文 500 字（1500 bytes）→ Threads 接受；501 字 → 拒絕。
+    //    → 截斷後應該剛好 500 字元。
+    expect(Array.from(calls[0].body.text as string).length).toBe(
       THREADS_TEXT_LIMIT
     );
-    expect(Array.from(calls[0].body.text as string).length).toBeLessThan(600);
     const validateStage = res.stages.find((s) => s.step === 'validate')!;
     expect(validateStage.detail).toMatch(/截斷/);
   });
 
-  it('text 超過 500 bytes（emoji）→ 依 bytes 判定（字元數 < 500 但 bytes 超過）', async () => {
+  it('text 超過 500 字元（emoji）→ 依 code points 判定', async () => {
     const calls = makeFetch((call) => {
       if (call.url.includes('/threads_publish')) return { json: { id: '1' } };
       return { json: { id: 'container-5' } };
     });
 
-    // 每個 emoji 4 bytes → 130 個 = 520 bytes > 500，但字元數只有 130
+    // ⭐ 2026-12-26 實測：🍎 = 1 個 code point（4 bytes）。
+    //    官方上限是 500 **characters**（code points），
+    //    → 130 個 emoji（130 cp / 520 bytes）**不會**超限，不該被截斷。
     const emoji = '🍎'.repeat(130);
     expect(Buffer.byteLength(emoji, 'utf8')).toBeGreaterThan(THREADS_TEXT_LIMIT);
     expect(Array.from(emoji).length).toBeLessThan(THREADS_TEXT_LIMIT);
@@ -207,7 +210,22 @@ describe('publishThreadsPost', () => {
     const res = await publishThreadsPost({ ...baseInput, text: emoji });
 
     expect(res.ok).toBe(true);
-    expect(Buffer.byteLength(calls[0].body.text as string, 'utf8')).toBeLessThanOrEqual(
+    // 沒超限 → 不截斷，文字原封不動
+    expect(calls[0].body.text as string).toBe(emoji);
+    expect(res.stages.find((s) => s.step === 'validate')!.detail).not.toMatch(/截斷/);
+  });
+
+  it('text 超過 500 字元（emoji 501 個）→ 截斷到 500', async () => {
+    const calls = makeFetch((call) => {
+      if (call.url.includes('/threads_publish')) return { json: { id: '1' } };
+      return { json: { id: 'container-5b' } };
+    });
+
+    const emoji = '🍎'.repeat(501);
+    const res = await publishThreadsPost({ ...baseInput, text: emoji });
+
+    expect(res.ok).toBe(true);
+    expect(Array.from(calls[0].body.text as string).length).toBe(
       THREADS_TEXT_LIMIT
     );
     expect(res.stages.find((s) => s.step === 'validate')!.detail).toMatch(/截斷/);
@@ -500,10 +518,27 @@ describe('isPublicHttpsUrl / truncateThreadsText', () => {
     expect(isPublicHttpsUrl('')).toBe(false);
   });
 
-  it('以 UTF-8 bytes 判定長度', () => {
+  it('以 code points 判定長度（2026-12-26 實測確認）', () => {
     expect(truncateThreadsText('短').truncated).toBe(false);
-    const r = truncateThreadsText('🍎'.repeat(130));
-    expect(r.truncated).toBe(true);
-    expect(Buffer.byteLength(r.text, 'utf8')).toBeLessThanOrEqual(THREADS_TEXT_LIMIT);
+
+    // 中文 500 字（1500 bytes）→ 不截斷（實測 Threads 接受）
+    const cn = truncateThreadsText('字'.repeat(500));
+    expect(cn.truncated).toBe(false);
+    expect(Array.from(cn.text).length).toBe(500);
+
+    // 中文 501 字 → 截斷到剛好 500
+    const cn2 = truncateThreadsText('字'.repeat(501));
+    expect(cn2.truncated).toBe(true);
+    expect(Array.from(cn2.text).length).toBe(THREADS_TEXT_LIMIT);
+
+    // 🍎 = 1 個 code point（4 bytes）→ 130 個不超限（舊的 bytes 規則會誤判）
+    const emoji = truncateThreadsText('🍎'.repeat(130));
+    expect(emoji.truncated).toBe(false);
+    expect(Array.from(emoji.text).length).toBe(130);
+
+    // 501 個 → 截斷
+    const emoji2 = truncateThreadsText('🍎'.repeat(501));
+    expect(emoji2.truncated).toBe(true);
+    expect(Array.from(emoji2.text).length).toBe(THREADS_TEXT_LIMIT);
   });
 });

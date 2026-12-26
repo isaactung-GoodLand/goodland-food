@@ -20,6 +20,8 @@
 
 import { readFileSync, existsSync } from 'node:fs';
 import { createDraft, ensurePublishTable, listJobs } from '@/lib/social/queue';
+// ⭐ 2026-12-26：回覆鏈（90 秒自回串 + 30 分鐘再回一則）
+import { createReplyChain } from '@/lib/social/reply-chain';
 
 /** 內容池檔案（由秘書 profile 的 workspace 維護） */
 const CONTENT_POOL =
@@ -77,6 +79,12 @@ interface PoolItem {
   qr_code_url?: string | null;
   /** 是否為輪播圖集（多圖 → 取第一張，其餘走串文） */
   carousel?: boolean;
+  /**
+   * ⭐ 2026-12-26：是否建立回覆鏈。
+   *   true  = 發布後 90 秒自回串 + 30 分鐘再回一則（爆款策略）
+   *   false = 不建（純功能型貼文不需要）
+   */
+  reply_planned?: boolean;
   /**
    * 串文的後續段落（可選）。
    * ⚠️ 2026-12-25：publisher 已支援 reply_to_id（官方參數）→
@@ -327,6 +335,62 @@ async function main() {
         item: item.id,
         scheduled_for: when.toISOString(),
       });
+
+      // ── ⭐ 2026-12-26：建立回覆鏈（90 秒自回串 + 30 分鐘再回一則）──
+      //
+      // 爆款策略（workspace/threads-viral-playbook.md §2.3 / §6）：
+      //   發布後 90 秒內自己回一則 → 串深度直接翻倍
+      //   發布後 30 分鐘再回一則 → 守住前 30 分鐘的互動窗口
+      //
+      // ⚠️ 回覆一律是 draft（要人工核准），且 scheduled_for 留 NULL
+      //    → 真正的「該發時間」由 claimDue 用「主貼 published_at + delay」算。
+      //
+      // ⚠️ 只有 content_type='culture' 與 'product' 的主貼才建回覆鏈
+      //    （純功能型貼文如 Dear Algo 不需要）。
+      if (item.reply_planned !== false) {
+        try {
+          const replies = await createReplyChain(job.id, item.caption, {
+            platform: 'threads',
+            target_account_id: threadsId,
+            media_url: item.media_url ?? item.mediaUrl ?? null,
+            media_path: item.media_path ?? item.mediaPath ?? null,
+          });
+          for (const r of replies) {
+            created.push({
+              id: r.jobId,
+              item: `${item.id}#reply${r.afterSeconds}s`,
+              scheduled_for: `主貼發布後 ${r.afterSeconds} 秒`,
+            });
+          }
+          if (replies.length > 0) {
+            process.stdout.write(
+              JSON.stringify({
+                ok: true,
+                event: 'reply_chain_created',
+                parent: job.id,
+                replies: replies.map((r) => ({
+                  id: r.jobId,
+                  afterSeconds: r.afterSeconds,
+                  role: r.role,
+                  templateId: r.templateId,
+                  purpose: r.purpose,
+                  chars: r.text.length,
+                })),
+              }) + '\n'
+            );
+          }
+        } catch (e) {
+          // 回覆鏈建立失敗不影響主貼
+          process.stdout.write(
+            JSON.stringify({
+              ok: true,
+              event: 'reply_chain_failed',
+              parent: job.id,
+              error: String(e).slice(0, 200),
+            }) + '\n'
+          );
+        }
+      }
 
       // ── 串文的後續段落 ──
       //
