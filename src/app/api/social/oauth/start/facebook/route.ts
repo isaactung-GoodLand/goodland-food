@@ -22,6 +22,9 @@
  */
 
 import { NextResponse } from 'next/server';
+// ⭐ 2026-12-26：App 憑證與 config_id 可從 Neon DB 讀
+//    → Vercel 不需要設定 FB_APP_ID / META_FB_CONFIG_ID 環境變數
+import { getMetaAppCredential } from '@/lib/social/meta-app-credential-db';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -34,20 +37,28 @@ const SCOPES = [
   'business_management',
 ];
 
-const APP_ID = process.env.META_FB_APP_ID ?? process.env.FB_APP_ID ?? '1878093520178299';
 const REDIRECT =
   process.env.META_FB_REDIRECT_URI ??
   process.env.FB_REDIRECT_URI ??
   'https://goodland-food.vercel.app/api/social/oauth/callback';
 
-/**
- * 粉專專用的 configuration ID（2026-12-26 建立）
- * → assets: Facebook Pages、permissions: pages_manage_posts
- */
-const CONFIG_ID =
-  process.env.META_FB_CONFIG_ID ?? process.env.FB_CONFIG_ID ?? '1829955018303035';
-
 export async function GET() {
+  // ⭐ 2026-12-26：App ID 與 config_id 的來源順序 → 環境變數 → Neon DB → 預設值
+  //    （Vercel 沒設 env 時靠 DB 撐住 → Isaac 不必進 Vercel 後台貼憑證）
+  const dbCred = await getMetaAppCredential('facebook').catch(() => null);
+
+  const appId =
+    process.env.META_FB_APP_ID ??
+    process.env.FB_APP_ID ??
+    dbCred?.clientId ??
+    '1878093520178299';
+
+  const configId =
+    process.env.META_FB_CONFIG_ID ??
+    process.env.FB_CONFIG_ID ??
+    dbCred?.configId ??
+    '1829955018303035';
+
   /**
    * ⚠️ 路徑是 https://www.facebook.com/dialog/oauth（**不能帶 v27.0 版本前綴**）。
    *    Meta 的登入對話框不接受 graph 版本前綴，帶了會 400。
@@ -55,13 +66,15 @@ export async function GET() {
   /** 走 configuration 的正式登入對話框（FB 粉專用） */
   const configOauthUrl =
     'https://www.facebook.com/dialog/oauth' +
-    `?client_id=${encodeURIComponent(APP_ID)}` +
-    `&config_id=${encodeURIComponent(CONFIG_ID)}` +
+    `?client_id=${encodeURIComponent(appId)}` +
+    `&config_id=${encodeURIComponent(configId)}` +
     '&display=popup' +
     '&override_default_response_type=true' +
     `&redirect_uri=${encodeURIComponent(REDIRECT)}` +
     '&response_type=code' +
-    '&state=%3CSTATE%3E' +
+    // ⭐ 2026-12-26：state 帶「用哪個 config_id 換 token」
+    //    → callback 據此選對的組態（帶錯就 Invalid Scopes）
+    '&state=facebook' +
     '&prompt=login';
 
   const html = `<!doctype html>
@@ -138,7 +151,7 @@ pages_show_list / public_profile 這三個必給的）。
 </div>
 
 <div class="box">
-<label>方式 B · 直接開始授權（組態 ${CONFIG_ID} · 已含 Facebook Pages + pages_manage_posts）</label>
+<label>方式 B · 直接開始授權（組態 ${configId} · 已含 Facebook Pages + pages_manage_posts）</label>
 <a class="btn" href="${configOauthUrl}">開始授權 →</a>
 <p class="meta">請用<strong>持有「甘田食品科技 Good Land Food &amp; Tech.」粉專的那個 Facebook 帳號</strong>登入，
 並在頁面勾選要管理的粉專。<br>

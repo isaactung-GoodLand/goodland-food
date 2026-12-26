@@ -96,6 +96,29 @@ export async function GET(request: NextRequest) {
   // ⭐ 頁面版 vs JSON 版：頁面版顯示 code 給 Isaac 複製，JSON 版給頁面上的 fetch 用
   const mode = searchParams.get('mode') ?? 'html';
 
+  /**
+   * ⭐⭐⭐ 2026-12-26：`state` 帶「用哪個 config_id 換 token」。
+   *
+   * 為什麼需要：
+   *   Facebook Login for Business 的每個 use case configuration 有自己的 config_id，
+   *   而**換 token 時必須帶對應的那一個**，帶錯就回 Invalid Scopes。
+   *
+   *   實測：
+   *     - FB 組態 1829955018303035 → pages_show_list / pages_read_engagement / pages_manage_posts
+   *     - IG 組態 1076736232106776 → instagram_basic / instagram_content_publish / ...
+   *
+   *   → 所以授權網址要帶 `state=<purpose>`，callback 依 purpose 選對 config_id。
+   *
+   * ⚠️ 沒帶 state 或帶了不認得的 → 退回「兩個都試」���保持舊流程相容。
+   */
+  const statePurpose = (searchParams.get('state') ?? '').trim().toLowerCase();
+  const configPurpose: 'facebook' | 'instagram' | 'threads' | null =
+    statePurpose === 'facebook' ||
+    statePurpose === 'instagram' ||
+    statePurpose === 'threads'
+      ? statePurpose
+      : null;
+
   // ⭐⭐⭐ 2026-12-26 大改版：自動完成整條流程。
   //
   // 原本的設計是「把 code 顯示在頁面上 → Isaac 複製給秘書 → 秘書換 token」。
@@ -115,7 +138,7 @@ export async function GET(request: NextRequest) {
   if (mode !== 'json') {
     // ── 情況 A：有 code → 直接換 token 並寫入 DB ──
     if (code && !error) {
-      const result = await exchangeOAuthCode(code);
+      const result = await exchangeOAuthCode(code, configPurpose);
 
       if (!result.ok) {
         return htmlPage({
@@ -280,8 +303,8 @@ export async function GET(request: NextRequest) {
     code_suffix: code.slice(-4),
   };
 
-  // 3. 交換 Token
-  const result = await exchangeOAuthCode(code);
+  // ── 4. 交換 Token ──
+  const result = await exchangeOAuthCode(code, configPurpose);
 
   if (!result.ok) {
     return NextResponse.json(

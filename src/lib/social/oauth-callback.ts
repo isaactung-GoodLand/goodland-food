@@ -1,4 +1,11 @@
 import { GRAPH_BASE, THREADS_BASE } from './graph';
+// ⭐ 2026-12-26：App 憑證（client_id / client_secret / config_id）可從 Neon DB 讀
+//    → Vercel 不需要設定 FB_APP_ID / FB_APP_SECRET 環境變數
+import {
+  resolveFacebookAppCredentials,
+  resolveInstagramAppCredentials,
+  resolveThreadsAppCredentials,
+} from './meta-app-credential-db';
 
 /**
  * 把 Facebook user access token 換成 Threads 的長效 token。
@@ -16,7 +23,9 @@ import { GRAPH_BASE, THREADS_BASE } from './graph';
  * 回傳 null 代表交換失敗 —— 呼叫端不應視為致命錯誤。
  */
 export async function exchangeThreadsToken(
-  threadsUserToken: string
+  threadsUserToken: string,
+  /** ⚠️ 2026-12-26：可由呼叫端傳入（從 DB 讀到的 Threads App secret） */
+  appSecretOverride?: string | null
 ): Promise<string | null> {
   // ⚠️ 官方文件（2025-03-27 版）：th_exchange_token 要用
   //    **Threads app secret**（App Dashboard > App settings > Basic > Threads App secret），
@@ -24,7 +33,9 @@ export async function exchangeThreadsToken(
   //    沒有設定 THREADS_APP_SECRET 時退回 FB_APP_SECRET —— 退回值**可能不對**，
   //    錯誤訊息會表現成 "invalid client secret"。
   const clientSecret =
-    process.env.THREADS_APP_SECRET ?? process.env.FB_APP_SECRET;
+    appSecretOverride ??
+    process.env.THREADS_APP_SECRET ??
+    process.env.FB_APP_SECRET;
   if (!clientSecret) return null;
 
   try {
@@ -45,7 +56,18 @@ export async function exchangeThreadsToken(
 /**
  * 交換 OAuth Code 並取得粉專權限資訊
  */
-export async function exchangeOAuthCode(code: string): Promise<
+export async function exchangeOAuthCode(
+  code: string,
+  /**
+   * ⭐ 2026-12-26：用哪個 use case configuration 的 config_id 來換 token。
+   *
+   * 實測：FB 組態 1829955018303035 → pages_*；IG 組態 1076736232106776 → instagram_*。
+   * 帶錯 → Invalid Scopes。
+   *
+   * 給 null → 兩個 config_id 都試（保持舊流程相容）。
+   */
+  configPurpose: 'facebook' | 'instagram' | 'threads' | null = null
+): Promise<
   | {
       ok: true;
       token: string;
@@ -73,8 +95,6 @@ export async function exchangeOAuthCode(code: string): Promise<
     }
   | { ok: false; error: string }
 > {
-  const clientId = process.env.FB_APP_ID;
-  const clientSecret = process.env.FB_APP_SECRET;
   // ⚠️ 2026-12-25：redirect_uri 可被覆寫（OAUTH_REDIRECT_URI）。
   //    原因：OAuth code 是**綁定**發起授權時那個 redirect_uri 的。
   //    若用 https://localhost/ 授權，交換時就必須用同一個值，
@@ -84,17 +104,40 @@ export async function exchangeOAuthCode(code: string): Promise<
     process.env.FB_REDIRECT_URI ??
     'https://goodland-food.vercel.app/api/social/oauth/callback';
 
+  // ⭐⭐⭐ 2026-12-26：憑證來源改成「環境變數 → Neon DB」。
+  //
+  // 為什麼：Vercel 端沒有 FB_APP_ID / FB_APP_SECRET → callback 回
+  // 「缺少必要的環境變數」→ Isaac 點完授權跳回來只看到錯誤（實測）。
+  //
+  // → 把 App 憑證存進 DB（meta_app_credentials 表），callback 直接讀。
+  //    結果：**Vercel 不需要設定任何 env**，Isaac 也不必進 Vercel 後台貼憑證。
+  //
+  // ⚠️ 環境變數仍優先（保留既有部署的行為，不破壞相容性）。
+  const fbCreds = await resolveFacebookAppCredentials();
+  const threadsCreds = await resolveThreadsAppCredentials();
+
+  const fbClientId = fbCreds.clientId;
+  const fbClientSecret = fbCreds.clientSecret;
+  // ⭐ 2026-12-26：依 configPurpose 選對應的 config_id
+  //    （FB 組態 → pages_*；IG 組態 → instagram_*；帶錯就 Invalid Scopes）
+  const fbConfigId =
+    configPurpose === 'instagram'
+      ? (await resolveInstagramAppCredentials()).configId
+      : configPurpose === 'facebook'
+        ? fbCreds.configId
+        : fbCreds.configId;
+
   // ⚠️ 2026-12-25 修正：原本這裡「FB_APP_ID / FB_APP_SECRET 缺一就直接失敗」。
   //    但 Threads 的授權流程根本不需要 FB 憑證（用 Threads App ID/Secret 就行），
   //    → 只跑 Threads 的 App 會被擋在門外，回「缺少必要的環境變數」。
   //    現在改成：FB 憑證只影響「要不要嘗試 FB 端點」，不是必要條件。
   //    兩個端點都沒有可用憑證時才真的失敗。
-  const hasFbCreds = !!(clientId && clientSecret);
-  if (!hasFbCreds && !process.env.THREADS_APP_ID) {
+  const hasFbCreds = !!(fbClientId && fbClientSecret);
+  if (!hasFbCreds && !threadsCreds.clientId) {
     return {
       ok: false,
       error:
-        '缺少必要的環境變數（需要 THREADS_APP_ID / THREADS_APP_SECRET，或 FB_APP_ID / FB_APP_SECRET）',
+        '缺少必要的環境變數（需要 THREADS_APP_ID / THREADS_APP_SECRET，或 FB_APP_ID / FB_APP_SECRET）—— 也沒有 DB 裡的 App 憑證',
     };
   }
 
@@ -118,9 +161,8 @@ export async function exchangeOAuthCode(code: string): Promise<
   //   ⚠️ 授權回跳的網址末尾可能多一段 "#_"（官方說要 strip it out）。
   //   它在 fragment 不進 query，但保險起見在呼叫端也會剝掉。
 
-  const threadsClientId = process.env.THREADS_APP_ID ?? clientId;
-  const threadsClientSecret =
-    process.env.THREADS_APP_SECRET ?? clientSecret;
+  const threadsClientId = threadsCreds.clientId ?? fbClientId;
+  const threadsClientSecret = threadsCreds.clientSecret ?? fbClientSecret;
 
   const attempts: Array<{
     base: string;
@@ -136,12 +178,12 @@ export async function exchangeOAuthCode(code: string): Promise<
       secret: threadsClientSecret,
     });
   }
-  if (clientId && clientSecret) {
+  if (fbClientId && fbClientSecret) {
     attempts.push({
       base: `${GRAPH_BASE}/oauth/access_token`,
-      id: clientId,
-      secret: clientSecret,
-      configId: process.env.META_FB_CONFIG_ID ?? process.env.FB_CONFIG_ID ?? undefined,
+      id: fbClientId,
+      secret: fbClientSecret,
+      configId: fbConfigId ?? undefined,
     });
   }
 
@@ -258,7 +300,7 @@ export async function exchangeOAuthCode(code: string): Promise<
   try {
     const dbgUrl = new URL(`${GRAPH_BASE}/debug_token`);
     dbgUrl.searchParams.set('input_token', userToken);
-    dbgUrl.searchParams.set('access_token', `${clientId}|${clientSecret}`);
+    dbgUrl.searchParams.set('access_token', `${fbClientId}|${fbClientSecret}`);
 
     const res = await fetch(dbgUrl.toString());
     const data = await res.json();
@@ -305,7 +347,7 @@ export async function exchangeOAuthCode(code: string): Promise<
   //    只有在真的拿到 threadsId 時才嘗試交換；失敗不視為致命。
   let threadsToken: string | null = null;
   if (threadsId) {
-    threadsToken = await exchangeThreadsToken(userToken);
+    threadsToken = await exchangeThreadsToken(userToken, threadsCreds.clientSecret);
   }
 
   // ── 5. 取 Instagram 專業帳號 ──
