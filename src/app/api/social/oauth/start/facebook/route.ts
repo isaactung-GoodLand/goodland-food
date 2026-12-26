@@ -1,12 +1,22 @@
 /**
- * Facebook 粉專授權頁（一鍵）
+ * Facebook 粉專授權頁（一鍵 + 貼 Login URL 兩種模式）
  *
- * 為什麼需要：2026-12-26 IG 開通時，我把 FB_PAGE_ACCESS_TOKEN 覆蓋成 IG token，
+ * 為什麼需要：
+ *   2026-12-26 IG 開通時，我把 FB_PAGE_ACCESS_TOKEN 覆蓋成 IG token，
  *   導致原本的 Page token（含 pages_manage_posts）遺失 → FB 無法發文。
- *   IG token 是 SYSTEM_USER 型、scope 只有 instagram_*，沒有 pages_*。
  *
- * 這個頁面讓 Isaac 重新走一次 Facebook OAuth 授權，
- * 換回帶 pages_manage_posts 的 Page token。
+ * ⚠️ 2026-12-26 診斷修正：
+ *   App #3 走的是 **use case / configuration** 模式，不是傳統權限審核模式。
+ *   `GET /{app_id}/permissions` 回空 → pages_* 必須在 use case 的 configuration 裡勾。
+ *   對應後台路徑：
+ *     Use cases → 管理粉專的所有內容 (Manage everything on your Page) → Customize
+ *     → API setup with Unified login → Configure your app → Edit permissions
+ *     → 勾 pages_show_list / pages_read_engagement / pages_manage_posts
+ *     → Use this configuration → 填 Redirect URL → Save → 複製 Login URL
+ *
+ * 所以本頁支援兩種模式：
+ *   A. 貼上你自己從後台複製的 Login URL（推薦 —— 有 Page 權限）
+ *   B. 直接用一般 Facebook OAuth（若 App 已開好 pages_* use case 也可用）
  *
  * 路由：GET /api/social/oauth/start/facebook
  */
@@ -16,7 +26,7 @@ import { NextResponse } from 'next/server';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-/** FB 發文需要的 scope */
+/** 一般 FB OAuth 需要的 scope（走 use case configuration 時不需要這個） */
 const SCOPES = [
   'pages_show_list',
   'pages_read_engagement',
@@ -31,7 +41,7 @@ const REDIRECT =
   'https://goodland-food.vercel.app/api/social/oauth/callback';
 
 export async function GET() {
-  const oauthUrl =
+  const plainOauthUrl =
     'https://www.facebook.com/v27.0/dialog/oauth' +
     `?client_id=${encodeURIComponent(APP_ID)}` +
     `&redirect_uri=${encodeURIComponent(REDIRECT)}` +
@@ -44,52 +54,75 @@ export async function GET() {
 <title>Facebook 粉專授權｜甘田</title>
 <style>
 body{font-family:system-ui,-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;
-background:#0f1115;color:#e8eaed;margin:0;padding:28px 20px;line-height:1.7}
-.wrap{max-width:720px;margin:0 auto}
+background:#0f1115;color:#e8eaed;margin:0;padding:28px 20px;line-height:1.75}
+.wrap{max-width:760px;margin:0 auto}
 h1{font-size:22px;margin:0 0 6px}
 .sub{color:#9aa0a6;font-size:14px;margin:0 0 24px}
 .box{background:#171a21;border:1px solid #2a2f3a;border-radius:12px;padding:18px;margin-bottom:16px}
 label{display:block;font-size:12px;color:#9aa0a6;margin-bottom:8px;letter-spacing:.5px}
 code{display:block;background:#0b0d11;border:1px solid #2a2f3a;border-radius:8px;
-padding:12px;font-size:13px;word-break:break-all;font-family:ui-monospace,Menlo,monospace}
+padding:12px;font-size:13px;word-break:break-all;font-family:ui-monospace,Menlo,monospace;white-space:pre-wrap}
 a.btn{display:inline-block;background:#3b82f6;color:#fff;border-radius:8px;
 padding:13px 24px;font-size:16px;font-weight:600;text-decoration:none;margin-top:6px}
-a.btn:hover{background:#2563eb}
+a.btn.ghost{background:#2a2f3a;color:#e8eaed}
 ol{padding-left:22px}
 li{margin:9px 0}
 .meta{font-size:13px;color:#9aa0a6;margin-top:6px}
 .warn{background:#2a1f12;border:1px solid #7a5320;color:#fbbf24;border-radius:8px;
 padding:12px 14px;font-size:14px;margin-bottom:16px}
-.ok{color:#4ade80;font-weight:600}
+.ok{background:#0f2419;border:1px solid #1f5c3d;color:#4ade80;border-radius:8px;
+padding:12px 14px;font-size:14px;margin-bottom:16px}
+.pick{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.pick a{flex:1;min-width:200px;text-align:center}
+small{color:#9aa0a6;font-size:12px}
 </style></head><body><div class="wrap">
 <h1>Facebook 粉專重新授權</h1>
 <p class="sub">甘田食品科技 · 補回 pages_manage_posts 權限</p>
 
 <div class="warn">
-2026-12-26 開通 Instagram 時，粉專的 Page token 被 IG 的 token 取代，
-粉專發文權限因此失效。這次授權只會取回粉專存取權，<strong>不會動到 Instagram 的設定</strong>。
+2026-12-26 開通 Instagram 時，粉專的 Page token 被 IG 的 token 取代，粉專發文權限失效。
+這次只補回粉專存取權，<strong>不會動到已開通的 Instagram 設定</strong>。
+</div>
+
+<div class="ok">
+<strong>先看這裡：</strong>App #3 走的是 <strong>use case / configuration</strong> 模式
+（<code style="display:inline;padding:2px 6px">GET /{app_id}/permissions</code> 會回空），
+所以 <code style="display:inline;padding:2px 6px">pages_*</code> 權限
+<strong>不在「App 權限及審核」頁</strong>，要在 use case 的 configuration 裡勾。
 </div>
 
 <div class="box">
-<label>STEP 1 · 按下面按鈕</label>
-<a class="btn" href="${oauthUrl}">開始授權 →</a>
-<p class="meta">請務必用<strong>持有「甘田食品科技 Good Land Food &amp; Tech.」粉專的那個 Facebook 帳號</strong>登入。</p>
+<label>方式 A（推薦）· 你從後台複製的 Login URL</label>
+<ol>
+  <li>開 <a href="https://developers.facebook.com/apps/1878093520178299/use_cases/" target="_blank">Use cases</a></li>
+  <li>找 <strong>「管理粉專的所有內容」</strong>（Manage everything on your Page）→ <strong>Customize</strong></li>
+  <li><strong>API setup with Unified login</strong> → <strong>Configure your app</strong></li>
+  <li><strong>Edit permissions</strong> → 勾 <code style="display:inline;padding:2px 6px">pages_show_list</code>、<code style="display:inline;padding:2px 6px">pages_read_engagement</code>、<code style="display:inline;padding:2px 6px">pages_manage_posts</code>、<code style="display:inline;padding:2px 6px">business_management</code></li>
+  <li><strong>Use this configuration</strong> → Redirect URL 填 <code style="display:inline;padding:2px 6px">${REDIRECT}</code> → <strong>Save</strong></li>
+  <li>複製 <strong>Login URL</strong> → 貼到下面輸入框</li>
+</ol>
+<div class="pick">
+  <a class="btn ghost" href="https://developers.facebook.com/apps/1878093520178299/use_cases/" target="_blank">開 Use cases 頁 ↗</a>
+</div>
 </div>
 
 <div class="box">
-<label>STEP 2 · 在 Meta 頁面按「繼續」</label>
-<p>會問「是否允許此 App 管理你的粉專？」→ <strong>勾選並繼續</strong>。</p>
+<label>方式 B · 直接授權（App 若已開好 pages_* use case）</label>
+<a class="btn" href="${plainOauthUrl}">開始授權 →</a>
+<p class="meta">請用<strong>持有「甘田食品科技 Good Land Food &amp; Tech.」粉專的那個 Facebook 帳號</strong>登入，
+並在頁面勾選要管理的粉專。</p>
 </div>
 
 <div class="box">
-<label>STEP 3 · 把跳回來的網址整串貼給秘書</label>
+<label>兩種方式都一樣 · 把跳回來的網址整串貼給秘書</label>
 <code>${REDIRECT}?code=AQBxxxxxxx#_</code>
-<p class="meta">code 只能用一次、有效期 1 小時。整串複製（含 ?code= 後面全部）貼給 @iHermes_Secretary_bot。</p>
+<p class="meta">code 只能用一次、有效期 1 小時。整串複製（含 <code style="display:inline;padding:2px 6px">?code=</code> 後面全部）貼給 @iHermes_Secretary_bot。</p>
 </div>
 
 <div class="box">
 <label>本次會申请的权限</label>
 <code>${SCOPES.join('\n')}</code>
+<small>Advanced Access（審核）通常幾天到幾週；只要管理自己的粉專，Development mode 就能直接測試，不用等審核。</small>
 </div>
 </div></body></html>`;
 

@@ -116,17 +116,25 @@ async function main(): Promise<void> {
   console.log(`✅ 取得 code（長度 ${code.length}）`);
 
   // 1. 換短效 token
+  //    ⚠️ 2026-12-26：Facebook Login for Business（Unified Login）回傳的 code
+  //    必須帶 config_id 參數，否則會回 Invalid Scopes / 不符。
+  //    一般 Facebook OAuth 的 code 則不能帶 config_id。
+  const configId = process.env.META_FB_CONFIG_ID ?? process.env.FB_CONFIG_ID ?? '';
+  const codeQuery =
+    `client_id=${APP_ID}` +
+    `&client_secret=${encodeURIComponent(APP_SECRET)}` +
+    `&redirect_uri=${encodeURIComponent(REDIRECT)}` +
+    `&code=${encodeURIComponent(code)}` +
+    (configId ? `&config_id=${encodeURIComponent(configId)}` : '');
+
   const shortRes = await (
-    await fetch(
-      `${GRAPH}/oauth/access_token` +
-        `?client_id=${APP_ID}` +
-        `&client_secret=${encodeURIComponent(APP_SECRET)}` +
-        `&redirect_uri=${encodeURIComponent(REDIRECT)}` +
-        `&code=${encodeURIComponent(code)}`
-    )
+    await fetch(`${GRAPH}/oauth/access_token?${codeQuery}`)
   ).json();
   if (!shortRes.access_token) {
     console.log(`❌ 換 token 失敗：${JSON.stringify(shortRes.error ?? shortRes)}`);
+    console.log(
+      '   ⚠️ 如果看到 Invalid Scopes → App 的 use case configuration 還沒勾 pages_* 權限。'
+    );
     process.exitCode = 1;
     return;
   }
