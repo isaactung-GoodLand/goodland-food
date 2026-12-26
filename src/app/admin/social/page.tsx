@@ -62,7 +62,7 @@ const CONTENT_LABEL: Record<string, string> = {
   product: '產品篇',
 };
 
-type Filter = 'all' | 'culture' | 'product' | 'draft' | 'rejected';
+type Filter = 'all' | 'culture' | 'product' | 'over_limit';
 
 function formatTime(iso: string | null): string {
   if (!iso) return '—';
@@ -202,10 +202,10 @@ export default function SocialDraftsPage() {
         return jobs.filter((j) => j.content_type === 'culture');
       case 'product':
         return jobs.filter((j) => j.content_type === 'product');
-      case 'draft':
-        return jobs.filter((j) => j.status === 'draft');
-      case 'rejected':
-        return jobs.filter((j) => j.status === 'rejected');
+      case 'over_limit':
+        return jobs.filter(
+          (j) => j.text_limit > 0 && j.caption_bytes > j.text_limit
+        );
       default:
         return jobs;
     }
@@ -216,8 +216,9 @@ export default function SocialDraftsPage() {
       all: jobs.length,
       culture: jobs.filter((j) => j.content_type === 'culture').length,
       product: jobs.filter((j) => j.content_type === 'product').length,
-      draft: jobs.filter((j) => j.status === 'draft').length,
-      rejected: jobs.filter((j) => j.status === 'rejected').length,
+      over_limit: jobs.filter(
+        (j) => j.text_limit > 0 && j.caption_bytes > j.text_limit
+      ).length,
     }),
     [jobs]
   );
@@ -448,8 +449,7 @@ export default function SocialDraftsPage() {
     { key: 'all', label: '全部', count: stats.all },
     { key: 'culture', label: '文化篇', count: stats.culture },
     { key: 'product', label: '產品篇', count: stats.product },
-    { key: 'draft', label: '待發', count: stats.draft },
-    { key: 'rejected', label: '已退回', count: stats.rejected },
+    { key: 'over_limit', label: '超出字數', count: stats.over_limit },
   ];
 
   return (
@@ -509,6 +509,10 @@ export default function SocialDraftsPage() {
               const dirty = isDirty(job);
               const bytes = e ? byteLen(e.caption) : job.caption_bytes;
               const over = job.text_limit > 0 && bytes > job.text_limit;
+              /**
+               * ⚠️ 審核台只顯示 draft（API 層已過濾 rejected 的系統清退殘留），
+               *    所以這裡每一筆都是「還能核准」的 → 超標就是真的要擋。
+               */
               const images = e?.images ?? [];
               const qr = e?.qr ?? null;
 
@@ -809,6 +813,9 @@ export default function SocialDraftsPage() {
                       onClick={() => approve(job)}
                       disabled={busy || over}
                       className="rounded-md bg-green-600 px-4 py-2 text-sm font-medium text-white hover:bg-green-700 disabled:opacity-50"
+                      title={
+                        over ? '文字超過平台上限，請先縮短' : '核准並排程發布'
+                      }
                     >
                       {busy ? '處理中…' : '核准'}
                     </button>

@@ -198,7 +198,16 @@ async function main() {
     if (j.platform !== 'threads') return false;
     if (!j.caption?.startsWith(DRAFT_MARKER)) return false;
     // 用 scheduled_for 的本地日期當排定日鍵；沒有才退回 created_at
-    return localDayKey(j.scheduled_for) ?? localDayKey(j.created_at) === todayKey;
+    //
+    // ⚠️ 2026-12-26 修正：原本寫成
+    //    `localDayKey(j.scheduled_for) ?? localDayKey(j.created_at) === todayKey`
+    //    但 `??` 優先級高於 `===` → 實際是「只要有 scheduled_for 就回傳它」
+    //    → 任何舊草稿都被算成「今天已排過」→ 排程永遠不重建。
+    //    （實測：4 筆 v4 舊草稿排定在今天，內容卻是舊版，
+    //      導致 v5 內容池永遠排不出來，#2154 696 bytes 超標卡住審核台。）
+    const dayKey =
+      localDayKey(j.scheduled_for) ?? localDayKey(j.created_at);
+    return dayKey === todayKey;
   });
 
   if (alreadyToday.length >= MAX_PER_DAY) {

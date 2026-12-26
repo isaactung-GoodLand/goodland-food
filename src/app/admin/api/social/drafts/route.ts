@@ -3,8 +3,20 @@
  *
  * 路由：GET /admin/api/social/drafts
  *
- * 只回傳 draft / rejected 的草稿 —— 這些是等待人工裁決的。
- * 已 approved/published 的不在這裡（那是排程在處理的）。
+ * ⭐ 2026-12-26：只回傳 **draft**。
+ *
+ * 為什麼不顯示 rejected：
+ *   rejected 這個狀態同時代表兩種完全不同的東西：
+ *   1. **人工退回**（Isaac 在審核台按「退回」）→ 值得看，要重擬
+ *   2. **系統清退**（測試殘留、重複草稿、被新內容池取代）→ 純垃圾
+ *
+ *   實測：43 筆 rejected 全部是第 2 種（測試殘留 / duplicate /
+ *   superseded_by_content_pool_v5…）。全部混在畫面上，
+ *   會讓 Isaac 誤以為網頁壞掉（畫面出現「測試佔位 target」這種內容）。
+ *
+ *   → 只顯示 draft（人工退回的可從「退回原因」辨識，之後需要再開放）。
+ *
+ * 已 rejected/published 的不在這裡（那是排程在處理的）。
  *
  * ⭐ 2026-12-26：加入 media_urls（多圖輪播）、qr_code_url、content_type。
  * ⭐ 2026-12-26：加入 caption_bytes（實際會發出去的位元組數）。
@@ -35,11 +47,11 @@ export async function GET(request: NextRequest) {
   }
 
   try {
+    // ⭐ 只取 draft —— rejected 混雜了人工退回與系統清退，see 檔頭說明
     const draft = await listJobs('draft', 100);
-    const rejected = await listJobs('rejected', 100);
 
     // 顯示用的精簡欄位（不帶 token 之類的敏感資料 —— job 表本來就沒有）
-    const jobs = [...draft, ...rejected].map((j) => ({
+    const jobs = draft.map((j) => ({
       id: j.id,
       platform: j.platform,
       target_account_id: j.target_account_id,
@@ -67,7 +79,6 @@ export async function GET(request: NextRequest) {
       jobs,
       counts: {
         draft: draft.length,
-        rejected: rejected.length,
         culture: jobs.filter((j) => j.content_type === 'culture').length,
         product: jobs.filter((j) => j.content_type === 'product').length,
         over_limit: jobs.filter(
