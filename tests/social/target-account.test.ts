@@ -152,7 +152,15 @@ describe('目標帳號單一事實來源', () => {
       expect(PLATFORM_TARGET_SPEC.facebook.tokenEnvChain).toContain(
         'FB_PAGE_ACCESS_TOKEN'
       );
-      expect(PLATFORM_TARGET_SPEC.instagram.tokenEnvChain).toContain(
+      // ⚠️ 2026-12-26 修正過時斷言：
+      //   IG 的 token 是 SYSTEM_USER 型（scope 只有 instagram_*），
+      //   拿 FB_PAGE_ACCESS_TOKEN 當 IG token 會讓 pages_manage_posts 失效
+      //   —— 而且會悄悄覆蓋掉 FB 的 token。
+      //   → IG 的 token 鏈**只有** META_IG_TOKEN（刻意的安全設計，不是回歸）。
+      expect(PLATFORM_TARGET_SPEC.instagram.tokenEnvChain).toEqual([
+        'META_IG_TOKEN',
+      ]);
+      expect(PLATFORM_TARGET_SPEC.instagram.tokenEnvChain).not.toContain(
         'FB_PAGE_ACCESS_TOKEN'
       );
     });
