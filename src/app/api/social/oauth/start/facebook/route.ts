@@ -117,6 +117,23 @@ pages_show_list / public_profile 這三個必給的）。
 </div>
 
 <div class="box">
+<label>後台英文對照表 · 照這個找就不會卡</label>
+<code>左側導覽列           → Use Cases
+頁面內新增按鈕        → Add Use Case
+use case 設定        → Customize
+權限頁（完整清單）    → Review &gt; App Review → Edit
+權限清單內每項        → 勾選框 + 垃圾桶圖示（移除用）
+
+要找的 use case（英文）→ Manage everything on your Page
+要勾的權限          → pages_manage_posts
+                    → pages_manage_metadata
+                    → pages_manage_read_engagement
+                    → pages_manage_engagement
+                    → pages_read_engagement</code>
+<small>「Manage everything on your Page」的 Customize 頁只會顯示 business_management / pages_show_list / public_profile 這三個必給的 —— 看不到 pages_manage_posts 是正常的，完整清單在 App Review → Edit 那頁。</small>
+</div>
+
+<div class="box">
 <label>兩種方式都一樣 · 把跳回來的網址整串貼給秘書</label>
 <code>${REDIRECT}?code=AQBxxxxxxx#_</code>
 <p class="meta">code 只能用一次、有效期 1 小時。整串複製（含 <code style="display:inline;padding:2px 6px">?code=</code> 後面全部）貼給 @iHermes_Secretary_bot。</p>
