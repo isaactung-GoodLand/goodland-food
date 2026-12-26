@@ -37,7 +37,7 @@ export async function GET(request: NextRequest) {
     const html = `<!doctype html>
 <html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Threads 授權｜甘田</title>
+<title>Meta 授權完成｜甘田</title>
 <style>
 body{font-family:system-ui,-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;
 background:#0f1115;color:#e8eaed;margin:0;padding:28px 20px;line-height:1.6}
@@ -58,7 +58,7 @@ pre{background:#0b0d11;border:1px solid #2a2f3a;border-radius:8px;padding:12px;
 font-size:12px;overflow:auto;white-space:pre-wrap;word-break:break-word}
 a{color:#60a5fa}
 </style></head><body><div class="wrap">
-<h1>Threads 授權</h1>
+<h1>Meta 授權完成</h1>
 <p class="sub">把下面這段 code 複製給秘書（@iHermes_Secretary_bot），或直接截圖這頁。</p>
 ${
   hasCode
