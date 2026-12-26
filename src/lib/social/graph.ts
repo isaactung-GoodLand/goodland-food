@@ -19,10 +19,51 @@
  * 錯誤訊息會過濾掉 token 字串（Graph API 錯誤偶爾會把 token 帶出來）。
  */
 
+import { createHmac } from 'node:crypto';
+
 export const GRAPH_VERSION = 'v27.0';
 export const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
 export const GRAPH_UPLOAD_BASE = 'https://rupload.facebook.com';
 export const THREADS_BASE = 'https://graph.threads.com/v1.0';
+
+// ─────────────────────────────────────────────────────────────
+// appsecret_proof
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 產生 appsecret_proof。
+ *
+ * ⚠️ 2026-12-26 實測踩坑：**公式是 HMAC-SHA256(key=app_secret, msg=access_token)**，
+ *    不是常見的 `sha256(token + secret)` 也不是 `sha256(secret + token)`。
+ *    用錯會得到 `Invalid appsecret_proof provided in the API argument`。
+ *
+ * 為什麼需要：從伺服器端呼叫 Graph API 時，Meta 要求附上這個簽章。
+ * 少了它 → `API calls from the server require an appsecret_proof argument`。
+ *
+ * 驗證方式（實測）：
+ *   hmac(key=secret, msg=token) → ✅ 通過
+ *   sha256(token+secret)        → ❌ Invalid appsecret_proof
+ *   sha256(secret+token)        → ❌ Invalid appsecret_proof
+ *   hmac(key=token, msg=secret) → ❌ Invalid appsecret_proof
+ */
+export function buildAppSecretProof(token: string, appSecret: string): string {
+  return createHmac('sha256', appSecret).update(token).digest('hex');
+}
+
+/**
+ * 從環境變數取得 app secret。
+ *
+ * ⚠️ 只在伺服器端使用 —— app secret 是機密，絕不可送到前端。
+ */
+export function appSecretFromEnv(): string | null {
+  const v =
+    process.env.FB_APP_SECRET ??
+    process.env.META_APP_SECRET ??
+    process.env.INSTAGRAM_APP_SECRET ??
+    process.env.THREADS_APP_SECRET ??
+    null;
+  return v && v.trim() !== '' ? v.trim() : null;
+}
 
 // ─────────────────────────────────────────────────────────────
 // 錯誤分類
@@ -124,6 +165,11 @@ export interface GraphRequestOptions {
    * DELETE 用於刪除已發布內容（Threads / IG）。
    */
   method?: 'GET' | 'POST' | 'DELETE';
+  /**
+   * App secret（用來算 appsecret_proof）。
+   * 不給 → 從環境變數取（FB_APP_SECRET / META_APP_SECRET / …）。
+   */
+  appSecret?: string | null;
 }
 
 export interface GraphResponse<T = any> {
@@ -134,7 +180,8 @@ export interface GraphResponse<T = any> {
 
 function buildQuery(
   params: Record<string, string | number | boolean | undefined | null> | undefined,
-  token: string
+  token: string,
+  appSecret?: string | null
 ): string {
   const sp = new URLSearchParams();
   if (params) {
@@ -144,6 +191,11 @@ function buildQuery(
     }
   }
   sp.set('access_token', token);
+  // ⚠️ 2026-12-26：伺服器端呼叫 Graph API 必帶 appsecret_proof，
+  //    少了會回 `API calls from the server require an appsecret_proof argument`。
+  if (appSecret) {
+    sp.set('appsecret_proof', buildAppSecretProof(token, appSecret));
+  }
   return sp.toString();
 }
 
@@ -201,16 +253,22 @@ export async function graphFetch<T = any>(
     timeoutMs = 30_000,
     retries = 2,
     method,
+    appSecret,
   } = opts;
+
+  const secret = appSecret ?? appSecretFromEnv();
 
   const url = path.startsWith('http')
     ? (() => {
         // 絕對 URL：把 access_token 加到既有 query
         const u = new URL(path);
         u.searchParams.set('access_token', token);
+        if (secret) {
+          u.searchParams.set('appsecret_proof', buildAppSecretProof(token, secret));
+        }
         return u.toString();
       })()
-    : `${GRAPH_BASE}${path.startsWith('/') ? path : `/${path}`}?${buildQuery(params, token)}`;
+    : `${GRAPH_BASE}${path.startsWith('/') ? path : `/${path}`}?${buildQuery(params, token, secret)}`;
 
   let lastErr: GraphError | null = null;
 

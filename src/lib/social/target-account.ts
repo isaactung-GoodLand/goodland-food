@@ -100,9 +100,12 @@ export const PLATFORM_TARGET_SPEC: Record<
   instagram: {
     idKind: 'Instagram 專業帳號數字 ID（IG User ID）',
     idEnvChain: ['META_IG_ID', 'IG_ACCOUNT_ID'],
-    tokenEnvChain: ['META_IG_TOKEN', 'FB_PAGE_ACCESS_TOKEN'],
+    // ⚠️ 2026-12-26：移掉 FB_PAGE_ACCESS_TOKEN fallback。
+    //    IG token 是 SYSTEM_USER 型（scope 只有 instagram_*），
+    //    拿它當 FB token 會讓 pages_manage_posts 失效 → 而且會覆蓋掉 FB 的 token。
+    tokenEnvChain: ['META_IG_TOKEN'],
     description:
-      '要發到哪個 IG 專業帳號。注意：這不是 IG username，是數字 ID；要用 GET /{page-id}?fields=instagram_business_account 取得。',
+      '要發到哪個 IG 專業帳號。注意：這不是 IG username，也不是 ig_id（那是短 id），要用 IG User ID（長數字，17-18 位）。用 GET /{IG_ID}?fields=username 驗證。',
   },
   threads: {
     idKind: 'Threads user ID',

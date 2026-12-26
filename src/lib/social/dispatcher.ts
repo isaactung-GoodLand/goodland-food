@@ -33,6 +33,14 @@
  *              META_PAGE_ID        → FB_PAGE_ID
  *   Instagram: META_IG_TOKEN       → FB_PAGE_ACCESS_TOKEN(IG 用 Page token 也行)
  *              META_IG_ID          → IG_ACCOUNT_ID
+ *
+ * ⚠️ 2026-12-26 教訓（IG 開通時踩到）：
+ *   FB 與 IG 的 token **不能混用**。
+ *   IG 用的是 SYSTEM_USER token（scope 只有 instagram_*），
+ *   把它寫進 FB_PAGE_ACCESS_TOKEN 會讓 FB 的 pages_manage_posts 失效。
+ *   → FB 用 FB_PAGE_ACCESS_TOKEN / META_PAGE_TOKEN（Page token）
+ *   → IG 用 META_IG_TOKEN（IG User / System User token）
+ *   兩個欄位分開存，不要互相覆蓋。
  *   Threads  : META_THREADS_TOKEN  → THREADS_ACCESS_TOKEN → FB_PAGE_ACCESS_TOKEN
  *              META_THREADS_ID     → THREADS_USER_ID
  *
@@ -142,7 +150,11 @@ export interface DispatchSummary {
 /** 各平台的 token 環境變數(依序 fallback) */
 const TOKEN_ENV: Record<SocialPlatform, readonly string[]> = {
   facebook: ['META_PAGE_TOKEN', 'FB_PAGE_ACCESS_TOKEN'],
-  instagram: ['META_IG_TOKEN', 'FB_PAGE_ACCESS_TOKEN'],
+  // ⚠️ 2026-12-26：**移掉 FB_PAGE_ACCESS_TOKEN 這個 fallback**。
+  //    IG 的 token 是 SYSTEM_USER 型（scope 只有 instagram_*），
+  //    拿它當 FB token 會讓 pages_manage_posts 失效 —— 而且會悄悄覆蓋掉 FB 的 token。
+  //    → IG 只認 META_IG_TOKEN（沒有就發不了，不要 fallback 到別人的 token）。
+  instagram: ['META_IG_TOKEN'],
   // ⚠️ 2026-12-25：加上 THREADS_ACCESS_TOKEN —— credential-store 寫入的就是這個名稱。
   //    少了它，OAuth 授權後寫進去的 token 會讀不到（名稱對不上就等於沒寫）。
   threads: ['META_THREADS_TOKEN', 'THREADS_ACCESS_TOKEN', 'FB_PAGE_ACCESS_TOKEN'],
