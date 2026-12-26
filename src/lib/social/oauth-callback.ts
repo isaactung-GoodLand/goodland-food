@@ -1,4 +1,4 @@
-import { GRAPH_BASE, THREADS_BASE } from './graph';
+import { buildAppSecretProof, GRAPH_BASE, THREADS_BASE } from './graph';
 // ⭐ 2026-12-26：App 憑證（client_id / client_secret / config_id）可從 Neon DB 讀
 //    → Vercel 不需要設定 FB_APP_ID / FB_APP_SECRET 環境變數
 import {
@@ -81,7 +81,13 @@ export async function exchangeOAuthCode(
         name: string | null;
         accessToken: string | null;
         tasks: string[];
+        instagramBusinessAccount?: {
+          id: string;
+          username?: string | null;
+        } | null;
       }>;
+      /** ⚠️ 2026-12-26：取不到粉專時的原因（不要靜默失敗） */
+      managedPagesError?: string | null;
       /** token 的 scope 清單（稽核用） */
       scopes: string[] | null;
       /** 到期時間（Unix 秒）；null = 永不過期 */
@@ -244,9 +250,25 @@ export async function exchangeOAuthCode(
   }
 
   // 2. 取得粉專清單
+  //
+  // ⚠️⚠️ 2026-12-26 實測踩坑：**必須帶 appsecret_proof**。
+  //    少了 → `API calls from the server require an appsecret_proof argument`
+  //    → 所有 Graph API 呼叫全失敗 → 粉專/IG 怎麼找都找不到。
+  //    （這正是 Isaac 看到「三個帳號都未取到」但權限清單全對的原因。）
+  //
+  //    公式：HMAC-SHA256(key=app_secret, msg=access_token) → hex
   const accountsUrl = new URL(`${GRAPH_BASE}/me/accounts`);
-  accountsUrl.searchParams.set('fields', 'id,name,access_token,tasks');
+  accountsUrl.searchParams.set(
+    'fields',
+    'id,name,access_token,tasks,instagram_business_account'
+  );
   accountsUrl.searchParams.set('access_token', userToken);
+  if (fbClientSecret) {
+    accountsUrl.searchParams.set(
+      'appsecret_proof',
+      buildAppSecretProof(userToken, fbClientSecret)
+    );
+  }
 
   let pageId: string | null = null;
   let pageToken: string | null = null;
@@ -262,18 +284,32 @@ export async function exchangeOAuthCode(
     name: string | null;
     accessToken: string | null;
     tasks: string[];
+    /** 粉專綁定的 IG 專業帳號（2026-12-26 實測：IG id 只這裡拿得到） */
+    instagramBusinessAccount?: {
+      id: string;
+      username?: string | null;
+    } | null;
   }> = [];
+
+  let managedPagesError: string | null = null;
 
   try {
     const res = await fetch(accountsUrl.toString());
     const data = await res.json();
     if (res.ok && Array.isArray(data.data)) {
       for (const p of data.data) {
+        const iba = p.instagram_business_account;
         managedPages.push({
           id: String(p.id),
           name: p.name ?? null,
           accessToken: p.access_token ?? null,
           tasks: Array.isArray(p.tasks) ? p.tasks : [],
+          instagramBusinessAccount: iba?.id
+            ? {
+                id: String(iba.id),
+                username: iba.username ?? null,
+              }
+            : null,
         });
       }
       // 找第一個包含 CREATE_CONTENT 權限的頁面
@@ -282,10 +318,19 @@ export async function exchangeOAuthCode(
         pageId = String(page.id);
         pageToken = page.access_token ?? null;
         pageName = page.name ?? null;
+      } else if (data.data.length > 0) {
+        // ⚠️ 2026-12-26：粉專找到了但沒有 CREATE_CONTENT → 記錄原因，不要靜默
+        managedPagesError = `找到 ${data.data.length} 個粉專，但沒有一個含 CREATE_CONTENT 權限`;
       }
+    } else {
+      // ⚠️ 2026-12-26：Graph API 呼叫失敗要看得見錯誤訊息
+      //    （這次踩到的就是它靜靜回 appsecret_proof 錯誤 → 粉專/IG 全找不到）
+      managedPagesError = `Graph API 錯誤：${
+        data?.error?.message ?? `HTTP ${res.status}`
+      }（code=${data?.error?.code ?? '?'}）`;
     }
-  } catch {
-    // 忽略錯誤，視為沒有可用粉專
+  } catch (e) {
+    managedPagesError = `網路錯誤：${e instanceof Error ? e.message : String(e)}`;
   }
 
   /**
@@ -356,14 +401,25 @@ export async function exchangeOAuthCode(
   // IG 發布需要「IG Professional Account 的數字 ID」（17-18 位），
   // 不是 username（goodland.food），也不是 ig_id（短 id）。
   //
-  // 抓法：同一支 user token 打 graph.facebook.com/v27.0/me/accounts
-  //   → 每個 Page 的 instagram_business_account 欄位
-  //   （但那個欄位在 IG-only 授權時不會出現）。
+  // ⚠️⚠️ 2026-12-26 實測修正：
+  //   原本用 `/me?fields=instagram_business_account` → **拿不到**。
+  //   實測正確做法是讀 **粉專的** `instagram_business_account` 欄位：
+  //     GET /me/accounts?fields=id,name,access_token,tasks,instagram_business_account
+  //     → data[0].instagram_business_account.id = "17841448469746936" ✅
   //
-  // → 所以改用「用 user token 打 /me?fields=instagram_business_account」，
-  //    這在「Facebook Login for Business + IG」的授權下會回。
+  //   → 所以上面取粉專時就順便把 IG id 一起帶回來。
   let igId: string | null = null;
   let igName: string | null = null;
+
+  // (a) 先從 managedPages 裡找粉專綁定的 IG（最可靠）
+  for (const p of managedPages) {
+    const iba = (p as any).instagramBusinessAccount;
+    if (iba?.id) {
+      igId = String(iba.id);
+      igName = iba.username ?? null;
+      break;
+    }
+  }
 
   try {
     const meUrl = new URL(`${GRAPH_BASE}/me`);
@@ -372,6 +428,13 @@ export async function exchangeOAuthCode(
       'id,name,instagram_business_account'
     );
     meUrl.searchParams.set('access_token', userToken);
+    // ⚠️ 2026-12-26：伺服器端呼叫必帶 appsecret_proof
+    if (fbClientSecret) {
+      meUrl.searchParams.set(
+        'appsecret_proof',
+        buildAppSecretProof(userToken, fbClientSecret)
+      );
+    }
 
     const res = await fetch(meUrl.toString());
     const data = await res.json();
@@ -391,6 +454,7 @@ export async function exchangeOAuthCode(
     pageToken,
     pageName,
     managedPages,
+    managedPagesError,
     scopes,
     expiresAt,
     threadsId,

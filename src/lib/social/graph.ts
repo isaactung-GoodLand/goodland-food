@@ -54,6 +54,12 @@ export function buildAppSecretProof(token: string, appSecret: string): string {
  * 從環境變數取得 app secret。
  *
  * ⚠️ 只在伺服器端使用 —— app secret 是機密，絕不可送到前端。
+ *
+ * ⚠️ 2026-12-26：環境變數沒有時，改讀 Neon DB 的 `meta_app_credentials`。
+ *    原因：Vercel 端沒有 FB_APP_SECRET → 伺服器端呼叫 Graph API 缺 appsecret_proof
+ *    → 回 `API calls from the server require an appsecret_proof argument` → 全部失敗。
+ *
+ *    ⚠️ 這是 async（要查 DB），但 `graphFetch` 是 async → 呼叫端可以 await。
  */
 export function appSecretFromEnv(): string | null {
   const v =
@@ -63,6 +69,27 @@ export function appSecretFromEnv(): string | null {
     process.env.THREADS_APP_SECRET ??
     null;
   return v && v.trim() !== '' ? v.trim() : null;
+}
+
+/**
+ * ⭐ 取得 app secret：環境變數 → Neon DB。
+ *
+ * 用法：`await resolveAppSecret()`
+ */
+export async function resolveAppSecret(): Promise<string | null> {
+  const fromEnv = appSecretFromEnv();
+  if (fromEnv) return fromEnv;
+
+  // ⚠️ 動態 import → 避免 graph.ts ←→ meta-app-credential-db.ts 的循環相依
+  try {
+    const { getMetaAppCredential } = await import('./meta-app-credential-db');
+    const cred = await getMetaAppCredential('facebook');
+    if (cred?.clientSecret) return cred.clientSecret;
+  } catch {
+    // DB 讀不到 → 回 null
+  }
+
+  return null;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -256,7 +283,7 @@ export async function graphFetch<T = any>(
     appSecret,
   } = opts;
 
-  const secret = appSecret ?? appSecretFromEnv();
+  const secret = appSecret ?? (await resolveAppSecret());
 
   const url = path.startsWith('http')
     ? (() => {

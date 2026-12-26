@@ -245,6 +245,16 @@ export async function GET(request: NextRequest) {
                 },
               ]
             : []),
+          ...(result.managedPagesError
+            ? [
+                {
+                  label: '⚠️ 取不到粉專的原因',
+                  body: result.managedPagesError,
+                  meta:
+                    '權限已拿到，但讀不到粉專清單 —— 這是程式端的呼叫問題，請回報秘書。',
+                },
+              ]
+            : []),
           {
             label: '已取得的權限',
             body: result.scopes?.length
