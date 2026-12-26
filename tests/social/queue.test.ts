@@ -108,9 +108,16 @@ describe('社群發布佇列(真實 Neon dev DB)', () => {
 
   it('2. ⚠️ draft 不能被 claimDue 取到(核心安全)', async () => {
     const job = await draft();
-    // 這個 case 要確認「整個佇列裡都沒有 draft 被取到」，
-    // 所以刻意不加 targetPrefix —— 必須做全域取件才有意義。
-    const claimed = await claimDue(10);
+    // 這個 case 要確認「整個佇列裡都沒有 draft 被取到」。
+    //
+    // ⚠️ 2026-12-26：原本這裡用全域取件 claimDue(10)（刻意不加 prefix）。
+    //    但全域取件會撈走**正式站已核准排程的貼文**（#1253 / #3031~#3033）
+    //    → 測試會把正式排程的貼文標成 publishing / needs_review → 隱性地雷。
+    //
+    //    → 改用 onlyIds 白名單鎖定自己那一筆，
+    //      驗證邏輯完全不變（這一筆是 draft → 不該被取到），
+    //      但不會碰到任何別人的資料。
+    const claimed = await claimDue(10, undefined, undefined, [job.id]);
     expect(claimed.map((c) => c.id)).not.toContain(job.id);
 
     const after = await getJob(job.id);
@@ -305,9 +312,9 @@ describe('社群發布佇列(真實 Neon dev DB)', () => {
       `UPDATE social_publish_jobs SET attempts = max_attempts WHERE id = $1`,
       [job.id]
     );
-    // 這個 case 要確認「整個佇列裡都沒有 draft 被取到」，
-    // 所以刻意不加 targetPrefix —— 必須做全域取件才有意義。
-    const claimed = await claimDue(10);
+    // ⚠️ 2026-12-26：改用 onlyIds 白名單（原本是全域取件 claimDue(10)）
+    //    → 全域取件會撈走正式站已核准排程的貼文（隱性地雷）。
+    const claimed = await claimDue(10, undefined, undefined, [job.id]);
     expect(claimed.map((c) => c.id)).not.toContain(job.id);
 
     const after = await getJob(job.id);

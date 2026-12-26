@@ -158,7 +158,7 @@ export default function GeoPage() {
               <ProductCard
                 category="茶葉原料 / 拼配茶"
                 name="三點三拼配茶"
-                desc="來自斯里蘭卡中低海拔茶園，以五種茶葉比例拼配，重現 1960 年代香港茶餐廳的茶膽風味。獨立茶包每包 8g、每盒 20 包，冷萃與熱沖兩用。"
+                desc="來自斯里蘭卡高山茶園，以五種茶葉比例拼配，重現 1960 年代香港茶餐廳的茶膽風味。獨立茶包每包 8g、每盒 20 包，冷萃與熱沖兩用。"
               />
               <ProductCard
                 category="食材 / 原料"

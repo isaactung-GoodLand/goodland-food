@@ -70,7 +70,18 @@ const CONTENT_LABEL: Record<string, string> = {
   product: '產品篇',
 };
 
-type Filter = 'all' | 'culture' | 'product' | 'over_limit';
+type Filter =
+  | 'all'
+  | 'culture'
+  | 'product'
+  | 'over_limit'
+  // ⭐ 2026-12-26：加平台篩選
+  //    Isaac：「不是只貼 threads？為什麼現有的貼文都是貼 FB 的？」
+  //    → 原因：審核台只顯示 draft，而 Threads 的貼文多已核准 → 只剩 FB 的草稿。
+  //    → 明確的平台篩選讓兩邊都看得到。
+  | 'platform_threads'
+  | 'platform_facebook'
+  | 'platform_instagram';
 
 function formatTime(iso: string | null): string {
   if (!iso) return '—';
@@ -232,6 +243,12 @@ export default function SocialDraftsPage() {
         return jobs.filter(
           (j) => j.text_limit > 0 && j.caption_chars > j.text_limit
         );
+      case 'platform_threads':
+        return jobs.filter((j) => j.platform === 'threads');
+      case 'platform_facebook':
+        return jobs.filter((j) => j.platform === 'facebook');
+      case 'platform_instagram':
+        return jobs.filter((j) => j.platform === 'instagram');
       default:
         return jobs;
     }
@@ -245,6 +262,9 @@ export default function SocialDraftsPage() {
       over_limit: jobs.filter(
         (j) => j.text_limit > 0 && j.caption_chars > j.text_limit
       ).length,
+      threads: jobs.filter((j) => j.platform === 'threads').length,
+      facebook: jobs.filter((j) => j.platform === 'facebook').length,
+      instagram: jobs.filter((j) => j.platform === 'instagram').length,
     }),
     [jobs]
   );
@@ -510,6 +530,9 @@ export default function SocialDraftsPage() {
     { key: 'culture', label: '文化篇', count: stats.culture },
     { key: 'product', label: '產品篇', count: stats.product },
     { key: 'over_limit', label: '超出字數', count: stats.over_limit },
+    { key: 'platform_threads', label: 'Threads', count: stats.threads },
+    { key: 'platform_facebook', label: 'Facebook', count: stats.facebook },
+    { key: 'platform_instagram', label: 'Instagram', count: stats.instagram },
   ];
 
   return (
@@ -517,7 +540,7 @@ export default function SocialDraftsPage() {
       <div className="mx-auto max-w-5xl">
         <header className="mb-6 flex items-center justify-between">
           <div>
-            <h1 className="text-2xl font-bold text-gray-900">Threads 貼文審核台</h1>
+            <h1 className="text-2xl font-bold text-gray-900">社群貼文審核台</h1>
             <p className="mt-1 text-sm text-gray-600">
               等待人工裁決的貼文。<strong>未按「核准」不會有任何內容被送出去。</strong>
               文字與配圖都可以先改、改完按「儲存修改」，再排定時間核准。
@@ -651,10 +674,13 @@ export default function SocialDraftsPage() {
                         setEdit(job.id, { caption: ev.target.value })
                       }
                       rows={8}
+                      readOnly={job.status === 'approved'}
                       className={
                         over
                           ? 'w-full rounded border border-red-400 bg-red-50 p-3 font-mono text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-red-300'
-                          : 'w-full rounded border border-gray-300 bg-white p-3 font-mono text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-gray-300'
+                          : job.status === 'approved'
+                            ? 'w-full cursor-not-allowed rounded border border-gray-200 bg-gray-50 p-3 font-mono text-sm text-gray-500'
+                            : 'w-full rounded border border-gray-300 bg-white p-3 font-mono text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-gray-300'
                       }
                       placeholder="貼文文字…"
                     />
@@ -934,16 +960,26 @@ export default function SocialDraftsPage() {
                       {busy ? '儲存中…' : '儲存修改'}
                     </button>
 
-                    <button
-                      onClick={() => approve(job)}
-                      disabled={busy || over}
-                      className="rounded-md bg-green-600 px-4 py-2 text-sm font-medium text-white hover:bg-green-700 disabled:opacity-50"
-                      title={
-                        over ? '文字超過平台上限，請先縮短' : '核准並排程發布'
-                      }
-                    >
-                      {busy ? '處理中…' : '核准'}
-                    </button>
+                    {/* ⭐ 2026-12-26：已核准的貼文不能重新核准 */}
+                    {job.status === 'approved' ? (
+                      <span
+                        className="rounded-md border border-green-200 bg-green-50 px-4 py-2 text-sm font-medium text-green-700"
+                        title="已核准，發布前仍可改時間（見行事曆）"
+                      >
+                        ✓ 已核准
+                      </span>
+                    ) : (
+                      <button
+                        onClick={() => approve(job)}
+                        disabled={busy || over}
+                        className="rounded-md bg-green-600 px-4 py-2 text-sm font-medium text-white hover:bg-green-700 disabled:opacity-50"
+                        title={
+                          over ? '文字超過平台上限，請先縮短' : '核准並排程發布'
+                        }
+                      >
+                        {busy ? '處理中…' : '核准'}
+                      </button>
+                    )}
 
                     <button
                       onClick={() => reject(job)}

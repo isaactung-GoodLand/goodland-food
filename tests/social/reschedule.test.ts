@@ -121,6 +121,8 @@ describe('reschedule（改排定時間）', () => {
     });
     expect(withUrls.ok).toBe(true);
 
+    // ⭐ 2026-12-26：FB 純文字圖文貼文也是合法的（走 /feed）
+    //    → 沒有媒體時不再是錯誤。
     const noMedia = validateForApproval({
       platform: 'facebook',
       caption: '有文字但沒媒體',
@@ -128,7 +130,6 @@ describe('reschedule（改排定時間）', () => {
       media_path: null,
       media_urls: [],
     });
-    expect(noMedia.ok).toBe(false);
-    expect(noMedia.reason).toMatch(/媒體/);
+    expect(noMedia.ok).toBe(true);
   });
 });

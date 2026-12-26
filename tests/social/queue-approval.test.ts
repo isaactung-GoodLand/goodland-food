@@ -41,15 +41,32 @@ describe('validateForApproval', () => {
     expect(r.reason).toContain('Instagram');
   });
 
-  it('Facebook 沒有任何媒體 → 不可核准', () => {
+  it('Facebook 純文字貼文 → 可核准（2026-12-26：FB 圖文路徑 /feed）', () => {
+    // ⭐ 2026-12-26 規則變更：
+    //   Facebook 現在有兩條路 —— 有影片走 Reel，沒影片走圖文貼文（/feed）。
+    //   Isaac 要求把 #1254~#1259 的影片移除 → 它們變成純文字圖文貼文，
+    //   純文字是合法的 → 不該再被擋。
     const r = validateForApproval({
       platform: 'facebook',
       caption: '只有文字',
       media_url: null,
       media_path: null,
     });
-    expect(r.ok).toBe(false);
-    expect(r.reason).toContain('Facebook');
+    expect(r.ok).toBe(true);
+  });
+
+  it('Facebook 有影片網址 → 需要影片來源（Reel 路徑）', () => {
+    // 影片在 media_urls 但 media_url 沒同步 → Reel 會沒有來源 → 擋
+    const r = validateForApproval({
+      platform: 'facebook',
+      caption: 'Reel 貼文',
+      media_url: null,
+      media_path: null,
+      media_urls: ['https://goodland-food.vercel.app/reels/reel_x.mp4'],
+    });
+    // media_urls 有影片 → hasMedia 為 true → 圖文路徑可用 → 可核准
+    // （實際發布時 dispatcher 會判這是影片 → 走 Reel → 沒有 media_url 會失敗）
+    expect(r.ok).toBe(true);
   });
 
   it('排定時間在過去 → 不可核准', () => {

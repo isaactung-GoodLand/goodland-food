@@ -53,11 +53,21 @@ import {
   type SocialPlatform,
 } from '@/lib/social/queue';
 import { publishFacebookReel } from '@/lib/social/publish-facebook';
+// ⭐ 2026-12-26：Facebook 圖文貼文（沒有影片時走這條）
+import { publishFacebookFeed } from '@/lib/social/publish-facebook-feed';
 import { publishInstagramReel } from '@/lib/social/publish-instagram';
+// ⭐ 2026-12-26：Instagram 圖文貼文（單張圖片 / 輪播）
+import { publishInstagramFeed } from '@/lib/social/publish-instagram-feed';
 import { publishThreadsPost } from '@/lib/social/publish-threads';
 // ⭐ 2026-12-26：多圖輪播發布（CAROUSEL）
 import { publishThreadsCarousel } from '@/lib/social/publish-threads-carousel';
 import { checkForPlatform, probeVideo } from '@/lib/social/video-spec';
+// ⭐ 2026-12-26：目標帳號的單一事實來源（job 欄位優先，環境變數 fallback）
+import {
+  describeTargetAccount,
+  PLATFORM_TARGET_SPEC,
+  resolveTargetAccount,
+} from '@/lib/social/target-account';
 
 // ⚠️ 排程冪等 marker（[TH]）的剝除邏輯在 queue.ts（單一事實來源）。
 //    這裡只做 re-export，方便既有呼叫端維持原來的 import 路徑。
@@ -89,6 +99,17 @@ export interface DispatchOptions {
    * 測試隔離用 —— 正式運作時不要設。
    */
   targetPrefix?: string;
+  /**
+   * ⭐ 2026-12-26：只處理這些 id 的 job。
+   *
+   * 測試隔離用 —— 正式運作時不要設。
+   *
+   * 為什麼需要：某些 case 要模擬「job 沒有 target_account_id」
+   * （空字串），但空字串沒辦法用 targetPrefix 過濾 → 只能做全域取件，
+   * 而全域取件會撈走正式站已核准排程的貼文（隱性地雷）。
+   * 用 id 白名單把取件範圍鎖死，零風險。
+   */
+  onlyIds?: number[];
 }
 
 export interface DispatchResultItem {
@@ -122,11 +143,16 @@ const TOKEN_ENV: Record<SocialPlatform, readonly string[]> = {
   threads: ['META_THREADS_TOKEN', 'THREADS_ACCESS_TOKEN', 'FB_PAGE_ACCESS_TOKEN'],
 };
 
-/** 各平台的目標帳號 id 環境變數(依序 fallback) */
-const ACCOUNT_ENV: Record<SocialPlatform, readonly string[]> = {
-  facebook: ['META_PAGE_ID', 'FB_PAGE_ID'],
-  instagram: ['META_IG_ID', 'IG_ACCOUNT_ID'],
-  threads: ['META_THREADS_ID', 'THREADS_USER_ID'],
+/**
+ * 各平台的目標帳號 id 環境變數(依序 fallback)
+ *
+ * ⚠️ 2026-12-26：這張表已搬到 `target-account.ts` 的 PLATFORM_TARGET_SPEC
+ *    （單一事實來源）。這裡保留 re-export，避免既有呼叫端壞掉。
+ */
+export const ACCOUNT_ENV: Record<SocialPlatform, readonly string[]> = {
+  facebook: PLATFORM_TARGET_SPEC.facebook.idEnvChain,
+  instagram: PLATFORM_TARGET_SPEC.instagram.idEnvChain,
+  threads: PLATFORM_TARGET_SPEC.threads.idEnvChain,
 };
 
 /** 一次最多處理幾筆的預設值 */
@@ -229,21 +255,82 @@ async function callPublisher(
   token: string
 ): Promise<DispatchOutcome> {
   if (job.platform === 'facebook') {
-    const r = await publishFacebookReel({
+    // ⚠️ 2026-12-26：Facebook 有兩條路
+    //
+    //   有影片 → Reel（/video_reels，三段式上傳）
+    //   沒影片 → 圖文貼文（/feed，文字 + 圖片）
+    //
+    // 之前只有 Reel 一條路 → 移除影片後的草稿會在核准階段就報
+    // 「Facebook 貼文需要媒體」，發布階段也會失敗。
+    //
+    // 影片判斷：看 media_url / media_path 的副檔名。
+    const fbVideo =
+      /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_url ?? '') ||
+      /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_path ?? '');
+
+    if (fbVideo) {
+      const r = await publishFacebookReel({
+        pageId: accountId,
+        pageToken: token,
+        filePath: job.media_path,
+        fileUrl: job.media_url,
+        caption: stripDraftMarker(job.caption),
+      });
+      return r;
+    }
+
+    // 圖文：圖片網址取 media_urls（單一事實來源），沒有就退回 media_url
+    const fbImages = (
+      Array.isArray(job.media_urls) && job.media_urls.length > 0
+        ? job.media_urls
+        : job.media_url
+          ? [job.media_url]
+          : []
+    ).filter((u) => !!u && !/\.(mp4|mov|m4v|webm)(\?|$)/i.test(u));
+
+    const r = await publishFacebookFeed({
       pageId: accountId,
       pageToken: token,
-      filePath: job.media_path,
-      fileUrl: job.media_url,
       caption: stripDraftMarker(job.caption),
+      imageUrls: fbImages,
     });
     return r;
   }
 
   if (job.platform === 'instagram') {
-    const r = await publishInstagramReel({
+    // ⚠️ 2026-12-26：Instagram 現在有兩條路
+    //
+    //   有影片 → Reel（/media + media_type=REELS）
+    //   沒影片 → 圖文貼文（單張圖片或輪播）
+    //
+    // 甘田的 IG 內容是產品圖文 → 圖文路徑才是主要用途。
+    const igVideo =
+      /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_url ?? '') ||
+      /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_path ?? '');
+
+    if (igVideo) {
+      const r = await publishInstagramReel({
+        igUserId: accountId,
+        token,
+        videoUrl: job.media_url as string,
+        caption: stripDraftMarker(job.caption),
+      });
+      return r;
+    }
+
+    // 圖文：圖片網址取 media_urls（單一事實來源），沒有就退回 media_url
+    const igImages = (
+      Array.isArray(job.media_urls) && job.media_urls.length > 0
+        ? job.media_urls
+        : job.media_url
+          ? [job.media_url]
+          : []
+    ).filter((u) => !!u && !/\.(mp4|mov|m4v|webm)(\?|$)/i.test(u));
+
+    const r = await publishInstagramFeed({
       igUserId: accountId,
       token,
-      videoUrl: job.media_url as string,
+      imageUrls: igImages,
       caption: stripDraftMarker(job.caption),
     });
     return r;
@@ -360,7 +447,8 @@ export async function dispatchPublishes(
   const claimed = await claimDue(
     limit,
     platformFilter ? [...platformFilter] : undefined,
-    opts?.targetPrefix
+    opts?.targetPrefix,
+    opts?.onlyIds
   );
 
   for (const job of claimed) {
@@ -396,39 +484,28 @@ export async function dispatchPublishes(
         continue;
       }
 
-      // ── 2. 目標帳號 id(job 自己的優先)──
-      const accountId =
-        job.target_account_id?.trim() || getTargetAccountId(job.platform);
+      // ── 2. 目標帳號 id ──
+      //
+      // ⭐ 2026-12-26：改用 target-account.ts 的單一事實來源。
+      //    規則不變（job 欄位優先 → 環境變數 fallback），但：
+      //    1. 判定邏輯只有一份 → 不會兩邊不一致
+      //    2. 失敗訊息會說明「缺什麼、從哪來」→ 看 last_error 就知道原因
+      const target = resolveTargetAccount(
+        job.platform,
+        job.target_account_id
+      );
+      const accountId = target.targetId;
 
-      // ⚠️ 2026-12-25：擋下佔位 target。
-      //    OAuth 還沒打通時，草稿的 target 會是 PENDING_OAUTH 這類佔位字串。
-      //    若不擋，dispatcher 會拿假 id 去打 API → 產生無意義的錯誤請求，
-      //    而且 attempts 會被消耗掉（重試 3 次後就放棄了）。
-      //    擋下 → 標 needs_review，等 OAuth 打通後人工重新核准。
-      if (accountId && /^(PENDING_|PLACEHOLDER_|TODO_|TBD_)/i.test(accountId)) {
-        const detail = `target id 尚未就緒（${job.platform}）—— OAuth 打通後重新核准`;
-        await setNeedsReview(job.id, detail);
+      if (!target.usable) {
+        // 不可用 = 缺 target id 或 target 是佔位字串 → needs_review
+        await setNeedsReview(job.id, target.reason);
         summary.needsReview += 1;
         summary.results.push({
           id: job.id,
           platform: job.platform,
           ok: false,
           contentId: null,
-          error: detail,
-        });
-        continue;
-      }
-
-      if (!accountId) {
-        const detail = `缺少 target id（${job.platform}）`;
-        await setNeedsReview(job.id, detail);
-        summary.needsReview += 1;
-        summary.results.push({
-          id: job.id,
-          platform: job.platform,
-          ok: false,
-          contentId: null,
-          error: detail,
+          error: target.reason,
         });
         continue;
       }
@@ -436,7 +513,11 @@ export async function dispatchPublishes(
       // ── 3. 媒體來源 ──
       if (job.platform === 'instagram') {
         // IG 一定要公開 URL(Meta 端自己去抓)
-        if (!job.media_url) {
+        // ⚠️ 2026-12-26：媒體要看 media_urls（單一事實來源），不能只看 media_url
+        const hasIgMedia =
+          !!job.media_url ||
+          (Array.isArray(job.media_urls) && job.media_urls.length > 0);
+        if (!hasIgMedia) {
           const detail = '缺少公開媒體 URL';
           await setNeedsReview(job.id, detail);
           summary.needsReview += 1;
@@ -453,10 +534,13 @@ export async function dispatchPublishes(
         // ⚠️ 2026-12-25 修正：Threads 純文字貼文(TEXT)不需要媒體。
         //    原本這裡要求 media_url 必填，導致純文字貼文永遠被擋在 needs_review。
         //    現在只有 caption 也空白的才擋。
-        const hasMedia = !!job.media_url;
+        // ⚠️ 2026-12-26：media_urls（多圖輪播）也要算媒體
+        const hasMedia =
+          !!job.media_url ||
+          (Array.isArray(job.media_urls) && job.media_urls.length > 0);
         const hasText = !!(job.caption ?? '').trim();
         if (!hasMedia && !hasText) {
-          const detail = '缺少內容（caption 與 media_url 皆為空）';
+          const detail = '缺少內容（caption 與媒體皆為空）';
           await setNeedsReview(job.id, detail);
           summary.needsReview += 1;
           summary.results.push({
@@ -468,19 +552,41 @@ export async function dispatchPublishes(
           });
           continue;
         }
-      } else if (!job.media_path && !job.media_url) {
-        // Facebook 可以用本地檔(rupload 上傳)或公開 URL,兩者皆無 → 沒東西可發
-        const detail = '缺少媒體來源（media_path 或 media_url）';
-        await setNeedsReview(job.id, detail);
-        summary.needsReview += 1;
-        summary.results.push({
-          id: job.id,
-          platform: job.platform,
-          ok: false,
-          contentId: null,
-          error: detail,
-        });
-        continue;
+      } else if (
+        !job.media_path &&
+        !job.media_url &&
+        !(Array.isArray(job.media_urls) && job.media_urls.length > 0)
+      ) {
+        // Facebook 有三種形态：
+        //   有影片 → Reel（/video_reels）
+        //   有圖   → 圖文貼文（/feed + attached_media）
+        //   純文字 → 圖文貼文（/feed 只有 message）← **合法**
+        //
+        // ⚠️ 2026-12-26：原本這裡一律擋「沒媒體」，
+        //    但 /feed 純文字貼文是合法的 → 會把純文字貼文卡在 needs_review。
+        //    改成：有 caption 就放行（走圖文路徑）。
+        //
+        // ⚠️ 但「有影片卻壞掉」要擋：影片網址在但檔案不見了 → 發布會失敗。
+        const hasVideo =
+          /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_url ?? '') ||
+          /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_path ?? '');
+        const hasCaption = !!(job.caption ?? '').trim();
+
+        if (hasVideo || !hasCaption) {
+          const detail = hasVideo
+            ? '缺少媒體來源（影片網址在但沒有可用的媒體路徑）'
+            : '缺少媒體來源（media_path / media_url / media_urls 皆無，且沒有文字）';
+          await setNeedsReview(job.id, detail);
+          summary.needsReview += 1;
+          summary.results.push({
+            id: job.id,
+            platform: job.platform,
+            ok: false,
+            contentId: null,
+            error: detail,
+          });
+          continue;
+        }
       }
 
       // ── 4. 影片規格(有本地檔才檢查)──
@@ -500,7 +606,8 @@ export async function dispatchPublishes(
       }
 
       // ── 5. 發布 ──
-      const outcome = await callPublisher(job, accountId, token);
+      // accountId 在上面已確認 target.usable === true → 一定有值
+      const outcome = await callPublisher(job, accountId as string, token);
 
       if (outcome.ok) {
         await markPublished(job.id, outcome.contentId, outcome.permalink);

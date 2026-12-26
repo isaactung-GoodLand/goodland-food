@@ -444,12 +444,24 @@ export function validateForApproval(
     return { ok: false, reason: '內容為空（caption 與 media 皆無），無可發布' };
   }
 
-  if (job.platform === 'instagram' && !job.media_url) {
-    return { ok: false, reason: 'Instagram 貼文需要公開媒體 URL' };
+  if (job.platform === 'instagram' && !hasMedia) {
+    return { ok: false, reason: 'Instagram 貼文需要媒體（media_url 或 media_urls）' };
   }
 
-  if (job.platform === 'facebook' && !hasMedia) {
-    return { ok: false, reason: 'Facebook 貼文需要媒體（media_path 或 media_url）' };
+  // ⭐ 2026-12-26：Facebook 現在有兩條路
+  //
+  //   有影片 → Reel（需要影片）
+  //   沒影片 → 圖文貼文（/feed，純文字也可以）
+  //
+  // Isaac 要求把 #1254~#1259 的影片移除 → 它們變成圖文貼文，
+  // 純文字是合法的 → **不該再被擋**。
+  //
+  // ⚠️ 但「有影片卻壞掉」的情況要擋：影片網址在但檔案不見了 → 發布會失敗。
+  const hasVideo =
+    /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_url ?? '') ||
+    /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_path ?? '');
+  if (job.platform === 'facebook' && hasVideo && !hasMedia) {
+    return { ok: false, reason: 'Facebook Reel 貼文需要影片（media_path 或 media_url）' };
   }
 
   if (scheduledFor != null) {
@@ -700,7 +712,18 @@ export async function claimDue(
    * 測試隔離用:多個測試檔會對同一張表跑 claimDue(全域取件),
    * 用 target_account_id 前綴就能各自只拿到自己的 job,互不干擾。
    */
-  targetPrefix?: string
+  targetPrefix?: string,
+  /**
+   * ⭐ 2026-12-26：明確的 id 白名單。
+   *
+   * 為什麼需要：有些測試案例要模擬「job 沒有 target_account_id」
+   * （target = 空字串），但空字串沒辦法用 targetPrefix 過濾
+   * （前綴比對抓不到它）→ 只能做全域取件。
+   *
+   * ⚠️ 全域取件會**撈走正式站已核准排程的貼文** → 隱性地雷。
+   * → 用這參數把取件範圍鎖死在指定 id，零風險。
+   */
+  onlyIds?: number[]
 ): Promise<PublishJob[]> {
   await ensurePublishTable();
   const capped = Math.min(Math.max(Number(limit) || 5, 1), 100);
@@ -761,6 +784,15 @@ export async function claimDue(
     conditions.push(`j.target_account_id LIKE $${nextParam}`);
     params.push(`${targetPrefix}%`);
     nextParam += 1;
+  }
+
+  // ⭐ 2026-12-26：id 白名單（測試隔離用）
+  // 放在 targetPrefix 之後 → 兩者都給時是 AND（最嚴格）。
+  if (onlyIds !== undefined && onlyIds.length > 0) {
+    const placeholders = onlyIds.map((_, i) => `$${nextParam + i}`).join(', ');
+    conditions.push(`j.id IN (${placeholders})`);
+    params.push(...onlyIds);
+    nextParam += onlyIds.length;
   }
 
   const { rows } = await pool.query(

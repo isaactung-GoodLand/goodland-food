@@ -29,28 +29,50 @@ import {
 } from '@/lib/social/queue';
 import { dispatchPublishes, getTargetAccountId, resolveToken } from '@/lib/social/dispatcher';
 import { publishFacebookReel } from '@/lib/social/publish-facebook';
+import { publishFacebookFeed } from '@/lib/social/publish-facebook-feed';
 import { publishInstagramReel } from '@/lib/social/publish-instagram';
+import { publishInstagramFeed } from '@/lib/social/publish-instagram-feed';
 import { publishThreadsPost } from '@/lib/social/publish-threads';
+import { publishThreadsCarousel } from '@/lib/social/publish-threads-carousel';
 
 // ─────────────────────────────────────────────────────────────
-// Mock:三個 publisher 模組(避免真的打 Meta)
+// Mock:publisher 模組(避免真的打 Meta)
+//
+// ⚠️ 2026-12-26：FB 與 IG 各有兩條路（Reel/影片 vs 圖文），
+//    Threads 也有單則 vs 輪播 → 全部都要 mock，
+//    否則 dispatcher 會真的去打 Meta API。
 // ─────────────────────────────────────────────────────────────
 
 vi.mock('@/lib/social/publish-facebook', () => ({
   publishFacebookReel: vi.fn(),
 }));
 
+vi.mock('@/lib/social/publish-facebook-feed', () => ({
+  publishFacebookFeed: vi.fn(),
+}));
+
 vi.mock('@/lib/social/publish-instagram', () => ({
   publishInstagramReel: vi.fn(),
+}));
+
+vi.mock('@/lib/social/publish-instagram-feed', () => ({
+  publishInstagramFeed: vi.fn(),
 }));
 
 vi.mock('@/lib/social/publish-threads', () => ({
   publishThreadsPost: vi.fn(),
 }));
 
+vi.mock('@/lib/social/publish-threads-carousel', () => ({
+  publishThreadsCarousel: vi.fn(),
+}));
+
 const fbMock = vi.mocked(publishFacebookReel);
+const fbFeedMock = vi.mocked(publishFacebookFeed);
 const igMock = vi.mocked(publishInstagramReel);
+const igFeedMock = vi.mocked(publishInstagramFeed);
 const thMock = vi.mocked(publishThreadsPost);
+const thCarouselMock = vi.mocked(publishThreadsCarousel);
 
 // ─────────────────────────────────────────────────────────────
 // 測試基礎建設
@@ -83,6 +105,7 @@ async function draft(opts: {
   platform?: 'facebook' | 'instagram' | 'threads';
   mediaPath?: string | null;
   mediaUrl?: string | null;
+  mediaUrls?: string[];
   caption?: string;
   targetAccountId?: string;
 }) {
@@ -92,6 +115,7 @@ async function draft(opts: {
       opts.targetAccountId ?? `${TAG}${Math.random().toString(36).slice(2, 10)}`,
     media_path: opts.mediaPath ?? null,
     media_url: opts.mediaUrl ?? null,
+    media_urls: opts.mediaUrls ?? null,
     caption: opts.caption ?? '測試貼文',
   });
   return job;
@@ -169,6 +193,32 @@ beforeEach(async () => {
   thMock.mockResolvedValue({
     ok: true,
     contentId: 'th_content_1',
+    permalink: null,
+    error: null,
+    retryable: false,
+    stages: [],
+  });
+  fbFeedMock.mockResolvedValue({
+    ok: true,
+    contentId: 'fb_feed_1',
+    permalink: 'https://fb.example/feed/1',
+    error: null,
+    retryable: false,
+    stages: [],
+    kind: null,
+  });
+  igFeedMock.mockResolvedValue({
+    ok: true,
+    contentId: 'ig_feed_1',
+    permalink: 'https://ig.example/p/1',
+    error: null,
+    retryable: false,
+    stages: [],
+    kind: null,
+  });
+  thCarouselMock.mockResolvedValue({
+    ok: true,
+    contentId: 'th_carousel_1',
     permalink: null,
     error: null,
     retryable: false,
@@ -313,20 +363,39 @@ describe('社群發布 dispatcher(真實 Neon dev DB)', () => {
     );
     const id = rows[0].id as number;
 
-    // 這筆 job 的 target_account_id 保持 TAG 前綴(讓 targetPrefix 過濾能取到它)，
-    // 而「缺少 target id」的判定改由 dispatcher 對空字串的處理來觸發:
-    // dispatcher 會把 target_account_id 視為 job 自帶的值優先,空字串應視為「沒有」。
-    // 這裡直接建立一筆 target_account_id 為空字串、且 platform 為 facebook 的 job。
+    // 把 target 清成空字串 → 這正是本 case 要測的情況。
+    // ⚠️ 空字串沒辦法用 targetPrefix 過濾（LIKE 抓不到）→ 必須用 onlyIds。
     await pool.query(
       `UPDATE social_publish_jobs SET target_account_id = '' WHERE id = $1`,
       [id]
     );
 
-    // 因為 targetPrefix 是用 target_account_id LIKE 過濾，
-    // 空字串不會匹配 TAG 前綴 → 這筆取不到。
-    // 因此這個 case 改用「不給 targetPrefix」來取，
-    // 前提是其他 case 的 job 都已被清理乾淨(cleanup() 在 beforeEach 執行)。
-    const summary = await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN } });
+    // ⭐ 2026-12-26：改用 onlyIds 白名單取代「全域取件」。
+    //
+    // ⚠️ 原本這裡「不給 targetPrefix」→ 全域取件 → 會撈走
+    //    **正式站已核准排程的貼文**（例如 #1253 / #3031~#3033）→
+    //    那是隱性地雷：測試會把正式排程的貼文標成 publishing / needs_review。
+    //
+    //    → 現在只鎖定自己那一筆 id，零風險。
+    //
+    //    同時**暫時清掉 Facebook 的目標帳號環境變數**，
+    //    讓 dispatcher 的 fallback（target-account.ts）也回 null
+    //    → accountId 為空 → 走「缺少 target id」分支 → needs_review。
+    const savedPageId = process.env.META_PAGE_ID;
+    const savedFbPageId = process.env.FB_PAGE_ID;
+    delete process.env.META_PAGE_ID;
+    delete process.env.FB_PAGE_ID;
+
+    let summary;
+    try {
+      summary = await dispatchPublishes({
+        tokens: { facebook: FAKE_TOKEN },
+        onlyIds: [id],
+      });
+    } finally {
+      if (savedPageId !== undefined) process.env.META_PAGE_ID = savedPageId;
+      if (savedFbPageId !== undefined) process.env.FB_PAGE_ID = savedFbPageId;
+    }
 
     expect(fbMock).not.toHaveBeenCalled();
     expect(summary.needsReview).toBe(1);
@@ -455,13 +524,19 @@ describe('社群發布 dispatcher(真實 Neon dev DB)', () => {
     expect(pending.filter((p) => p!.status === 'approved')).toHaveLength(2);
   });
 
-  it('12. FB 的 job 缺 media_path 與 media_url → needs_review', async () => {
-    const job = await draft({ mediaPath: null, mediaUrl: null });
+  it('12. FB 的 job 缺媒體且沒有文字 → needs_review', async () => {
+    // ⚠️ 2026-12-26：這條斷言改寫過。
+    //    原本是「缺 media_path 與 media_url → needs_review」，
+    //    但 FB 圖文貼文（/feed）**純文字是合法的** → 有 caption 就該放行。
+    //    → 現在改成「缺媒體 **且** 沒文字」才擋。
+    //    （純文字會發 → 由 19b 那條測試負責驗證）
+    const job = await draft({ mediaPath: null, mediaUrl: null, caption: '   ' });
     await approve(job.id);
 
     const summary = await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN }, targetPrefix: TAG });
 
     expect(fbMock).not.toHaveBeenCalled();
+    expect(fbFeedMock).not.toHaveBeenCalled();
     expect(summary.needsReview).toBe(1);
 
     const after = await getJob(job.id);
@@ -612,7 +687,10 @@ describe('社群發布 dispatcher(真實 Neon dev DB)', () => {
     });
     await approve(job.id);
 
-    const summary = await dispatchPublishes({ tokens: { threads: FAKE_TOKEN } });
+    const summary = await dispatchPublishes({
+      tokens: { threads: FAKE_TOKEN },
+      onlyIds: [job.id],
+    });
 
     expect(summary.published).toBe(0);
     expect(summary.needsReview).toBe(1);
@@ -670,5 +748,126 @@ describe('社群發布 dispatcher(真實 Neon dev DB)', () => {
       contentId: 'fb_content_1',
       error: null,
     });
+  });
+
+  // ─────────────────────────────────────────────────────────────
+  // ⭐ 2026-12-26：FB / IG / Threads 各自的「圖文 vs 影片 vs 輪播」分流
+  // ─────────────────────────────────────────────────────────────
+
+  it('19. FB 有影片網址 → 走 Reel，不走圖文', async () => {
+    const job = await draft({ mediaUrl: 'https://cdn.example/a.mp4' });
+    await approve(job.id);
+
+    await dispatchPublishes({ tokens: { facebook: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(fbMock).toHaveBeenCalledTimes(1);
+    expect(fbFeedMock).not.toHaveBeenCalled();
+  });
+
+  it('19a. FB 沒有影片但有圖 → 走圖文 /feed', async () => {
+    const job = await draft({
+      mediaUrl: null,
+      mediaUrls: ['https://cdn.example/a.jpg', 'https://cdn.example/b.jpg'],
+      caption: '產品圖文',
+    });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({
+      tokens: { facebook: FAKE_TOKEN },
+      targetPrefix: TAG,
+    });
+
+    expect(fbFeedMock).toHaveBeenCalledTimes(1);
+    expect(fbMock).not.toHaveBeenCalled();
+    expect(fbFeedMock.mock.calls[0][0].imageUrls).toEqual([
+      'https://cdn.example/a.jpg',
+      'https://cdn.example/b.jpg',
+    ]);
+    expect(summary.published).toBe(1);
+
+    const after = await getJob(job.id);
+    expect(after!.status).toBe('published');
+    expect(after!.content_id).toBe('fb_feed_1');
+  });
+
+  it('19b. FB 純文字（無媒體）→ 走圖文 /feed（純文字是合法的）', async () => {
+    const job = await draft({ mediaUrl: null, mediaPath: null, caption: '純文字貼文' });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({
+      tokens: { facebook: FAKE_TOKEN },
+      targetPrefix: TAG,
+    });
+
+    expect(fbFeedMock).toHaveBeenCalledTimes(1);
+    expect(summary.published).toBe(1);
+  });
+
+  it('20. IG 有影片網址 → 走 Reel，不走圖文', async () => {
+    const job = await draft({
+      platform: 'instagram',
+      mediaUrl: 'https://cdn.example/ig.mp4',
+    });
+    await approve(job.id);
+
+    await dispatchPublishes({ tokens: { instagram: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(igMock).toHaveBeenCalledTimes(1);
+    expect(igFeedMock).not.toHaveBeenCalled();
+  });
+
+  it('20a. IG 圖片 → 走圖文路徑', async () => {
+    const job = await draft({
+      platform: 'instagram',
+      mediaUrl: 'https://cdn.example/ig.jpg',
+      caption: 'IG 產品圖',
+    });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({
+      tokens: { instagram: FAKE_TOKEN },
+      targetPrefix: TAG,
+    });
+
+    expect(igFeedMock).toHaveBeenCalledTimes(1);
+    expect(igMock).not.toHaveBeenCalled();
+    expect(igFeedMock.mock.calls[0][0].imageUrls).toEqual(['https://cdn.example/ig.jpg']);
+    expect(summary.published).toBe(1);
+
+    const after = await getJob(job.id);
+    expect(after!.status).toBe('published');
+    expect(after!.content_id).toBe('ig_feed_1');
+  });
+
+  it('20b. IG 多張圖 → 走圖文路徑（publisher 端會自動判斷輪播）', async () => {
+    const job = await draft({
+      platform: 'instagram',
+      mediaUrl: null,
+      mediaUrls: ['https://cdn.example/i1.jpg', 'https://cdn.example/i2.jpg'],
+    });
+    await approve(job.id);
+
+    await dispatchPublishes({ tokens: { instagram: FAKE_TOKEN }, targetPrefix: TAG });
+
+    expect(igFeedMock).toHaveBeenCalledTimes(1);
+    expect(igFeedMock.mock.calls[0][0].imageUrls).toHaveLength(2);
+  });
+
+  it('21. Threads 多張圖 → 走輪播', async () => {
+    const job = await draft({
+      platform: 'threads',
+      mediaUrl: null,
+      mediaUrls: ['https://cdn.example/t1.jpg', 'https://cdn.example/t2.jpg'],
+    });
+    await approve(job.id);
+
+    const summary = await dispatchPublishes({
+      tokens: { threads: FAKE_TOKEN },
+      targetPrefix: TAG,
+    });
+
+    expect(thCarouselMock).toHaveBeenCalledTimes(1);
+    expect(thMock).not.toHaveBeenCalled();
+    expect(summary.published).toBe(1);
   });
 });

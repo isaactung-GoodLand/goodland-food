@@ -56,8 +56,21 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    // ⭐ 只取 draft —— rejected 混雜了人工退回與系統清退，see 檔頭說明
-    const draft = await listJobs('draft', 100);
+    // ⚠️ 2026-12-26：取 draft + approved
+    //
+    //   只取 draft 的後果：Isaac 看到「現有的貼文都是 FB 的」，
+    //   因為 Threads 的貼文多已核准（approved）→ 不在審核台裡。
+    //
+    //   approved 也要顯示的理由：
+    //   - 讓 Isaac 看得到「已排定、等著發」的貼文
+    //   - 行事曆上排定的就是這些
+    //
+    //   ⚠️ approved 的貼文**不能編輯**（queue.updateDraft 會擋），
+    //      但可以「改時間」（reschedule 允許 approved）。
+    const draft = [
+      ...(await listJobs('draft', 100)),
+      ...(await listJobs('approved', 100)),
+    ];
 
     // 顯示用的精簡欄位（不帶 token 之類的敏感資料 —— job 表本來就沒有）
     const jobs = draft.map((j) => ({
