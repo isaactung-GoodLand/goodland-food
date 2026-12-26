@@ -1,7 +1,7 @@
 'use client';
 
 /**
- * 社群發布草稿審核台
+ * 社群發布草稿審核台（Threads 專用版）
  *
  * 路由：/admin/social
  *
@@ -9,9 +9,15 @@
  *   - 只有 draft / rejected 的草稿會出現在這裡
  *   - 點「核准」才會把狀態改成 approved，dispatcher 才可能送出去
  *   - 排定時間不得早於當下（後端會擋，前端也擋）
+ *
+ * ⭐ 2026-12-26 升級：
+ *   - 多圖輪播預覽（media_urls，順序即輪播順序）
+ *   - QR Code 標示（產品篇最後一張 = 賣場 QR Code）
+ *   - 內容類型標籤（culture 文化篇 / product 產品篇）
+ *   - 篩選器（全部 / 文化篇 / 產品篇 / 待發 / 已退回）
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 interface DraftJob {
   id: number;
@@ -20,6 +26,12 @@ interface DraftJob {
   caption: string;
   media_url: string | null;
   media_path: string | null;
+  /** ⭐ 多圖輪播（順序 = 輪播順序） */
+  media_urls: string[];
+  /** ⭐ 賣場 QR Code */
+  qr_code_url: string | null;
+  /** ⭐ 'culture' | 'product' */
+  content_type: string;
   status: string;
   scheduled_for: string | null;
   created_at: string;
@@ -31,6 +43,13 @@ const PLATFORM_LABEL: Record<string, string> = {
   instagram: 'Instagram',
   threads: 'Threads',
 };
+
+const CONTENT_LABEL: Record<string, string> = {
+  culture: '文化篇',
+  product: '產品篇',
+};
+
+type Filter = 'all' | 'culture' | 'product' | 'draft' | 'rejected';
 
 function formatTime(iso: string | null): string {
   if (!iso) return '—';
@@ -53,12 +72,25 @@ function toLocalInput(iso: string | null): string {
   return new Date(d.getTime() - offset).toISOString().slice(0, 16);
 }
 
+/** 取這筆草稿實際會發的圖片清單（含 QR Code 附加邏輯，與後端一致） */
+function effectiveImages(job: DraftJob): string[] {
+  const list: string[] = [];
+  const push = (u: string | null | undefined) => {
+    if (u && u.trim() && !list.includes(u.trim())) list.push(u.trim());
+  };
+  for (const u of job.media_urls ?? []) push(u);
+  if (list.length === 0) push(job.media_url);
+  push(job.qr_code_url);
+  return list;
+}
+
 export default function SocialDraftsPage() {
   const [jobs, setJobs] = useState<DraftJob[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [schedules, setSchedules] = useState<Record<number, string>>({});
+  const [filter, setFilter] = useState<Filter>('all');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -67,12 +99,13 @@ export default function SocialDraftsPage() {
       const r = await fetch('/admin/api/social/drafts');
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || '載入失敗');
-      setJobs(data.jobs || []);
+      const list: DraftJob[] = data.jobs || [];
+      setJobs(list);
       // 預設排定時間 = 現在 + 10 分鐘（留一點反應時間，也一定不會早於當下）
       const now = new Date(Date.now() + 10 * 60_000);
       const def = toLocalInput(now.toISOString());
       const next: Record<number, string> = {};
-      for (const j of data.jobs || []) {
+      for (const j of list) {
         next[j.id] = j.scheduled_for ? toLocalInput(j.scheduled_for) : def;
       }
       setSchedules(next);
@@ -86,6 +119,32 @@ export default function SocialDraftsPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  const filtered = useMemo(() => {
+    switch (filter) {
+      case 'culture':
+        return jobs.filter((j) => j.content_type === 'culture');
+      case 'product':
+        return jobs.filter((j) => j.content_type === 'product');
+      case 'draft':
+        return jobs.filter((j) => j.status === 'draft');
+      case 'rejected':
+        return jobs.filter((j) => j.status === 'rejected');
+      default:
+        return jobs;
+    }
+  }, [jobs, filter]);
+
+  const stats = useMemo(
+    () => ({
+      all: jobs.length,
+      culture: jobs.filter((j) => j.content_type === 'culture').length,
+      product: jobs.filter((j) => j.content_type === 'product').length,
+      draft: jobs.filter((j) => j.status === 'draft').length,
+      rejected: jobs.filter((j) => j.status === 'rejected').length,
+    }),
+    [jobs]
+  );
 
   const approve = async (job: DraftJob) => {
     const raw = schedules[job.id];
@@ -145,14 +204,23 @@ export default function SocialDraftsPage() {
     }
   };
 
+  const FILTERS: { key: Filter; label: string; count: number }[] = [
+    { key: 'all', label: '全部', count: stats.all },
+    { key: 'culture', label: '文化篇', count: stats.culture },
+    { key: 'product', label: '產品篇', count: stats.product },
+    { key: 'draft', label: '待發', count: stats.draft },
+    { key: 'rejected', label: '已退回', count: stats.rejected },
+  ];
+
   return (
     <main className="min-h-screen bg-gray-50 p-6">
       <div className="mx-auto max-w-5xl">
         <header className="mb-6 flex items-center justify-between">
           <div>
-            <h1 className="text-2xl font-bold text-gray-900">社群發布草稿</h1>
+            <h1 className="text-2xl font-bold text-gray-900">Threads 貼文審核台</h1>
             <p className="mt-1 text-sm text-gray-600">
-              等待人工裁決的貼文。未按「核准」不會有任何內容被送出去。
+              等待人工裁決的貼文。<strong>未按「核准」不會有任何內容被送出去。</strong>
+              多圖會以輪播形式發布，產品篇最後一張是賣場 QR Code。
             </p>
           </div>
           <button
@@ -163,6 +231,23 @@ export default function SocialDraftsPage() {
           </button>
         </header>
 
+        {/* 篩選列 */}
+        <div className="mb-5 flex flex-wrap gap-2">
+          {FILTERS.map((f) => (
+            <button
+              key={f.key}
+              onClick={() => setFilter(f.key)}
+              className={
+                filter === f.key
+                  ? 'rounded-full bg-gray-900 px-3.5 py-1.5 text-sm font-medium text-white'
+                  : 'rounded-full border border-gray-300 bg-white px-3.5 py-1.5 text-sm text-gray-700 hover:bg-gray-50'
+              }
+            >
+              {f.label} ({f.count})
+            </button>
+          ))}
+        </div>
+
         {error && (
           <div className="mb-4 rounded-md border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-800">
             {error}
@@ -171,14 +256,15 @@ export default function SocialDraftsPage() {
 
         {loading ? (
           <p className="text-sm text-gray-500">載入中…</p>
-        ) : jobs.length === 0 ? (
+        ) : filtered.length === 0 ? (
           <div className="rounded-md border border-gray-200 bg-white p-8 text-center text-sm text-gray-500">
-            沒有待處理的草稿。
+            沒有符合條件的草稿。
           </div>
         ) : (
           <ul className="space-y-4">
-            {jobs.map((job) => {
+            {filtered.map((job) => {
               const busy = busyId === job.id;
+              const images = effectiveImages(job);
               return (
                 <li
                   key={job.id}
@@ -191,9 +277,23 @@ export default function SocialDraftsPage() {
                     <span className="rounded bg-blue-100 px-2 py-1 font-medium text-blue-800">
                       {PLATFORM_LABEL[job.platform] ?? job.platform}
                     </span>
+                    <span
+                      className={
+                        job.content_type === 'culture'
+                          ? 'rounded bg-emerald-100 px-2 py-1 font-medium text-emerald-800'
+                          : 'rounded bg-amber-100 px-2 py-1 font-medium text-amber-800'
+                      }
+                    >
+                      {CONTENT_LABEL[job.content_type] ?? job.content_type}
+                    </span>
                     <span className="rounded bg-gray-100 px-2 py-1 text-gray-700">
                       {job.status}
                     </span>
+                    {images.length > 1 && (
+                      <span className="rounded bg-purple-100 px-2 py-1 font-medium text-purple-800">
+                        輪播 {images.length} 張
+                      </span>
+                    )}
                     <span className="text-gray-500">
                       建立於 {formatTime(job.created_at)}
                     </span>
@@ -204,21 +304,54 @@ export default function SocialDraftsPage() {
                     )}
                   </div>
 
+                  {/* ⭐ 多圖輪播預覽 */}
+                  {images.length > 0 && (
+                    <div className="mb-3">
+                      <div className="mb-1.5 text-xs font-medium text-gray-600">
+                        配圖（{images.length} 張，依序發布）
+                        {job.qr_code_url && (
+                          <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-amber-800">
+                            最後一張 = 賣場 QR Code
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {images.map((u, i) => (
+                          <a
+                            key={`${u}-${i}`}
+                            href={u}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="group relative block"
+                            title={`第 ${i + 1} 張：${u}`}
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={u}
+                              alt={`第 ${i + 1} 張配圖`}
+                              className="h-28 w-28 rounded border border-gray-200 object-cover"
+                              onError={(e) => {
+                                (e.target as HTMLImageElement).style.visibility = 'hidden';
+                              }}
+                            />
+                            <span className="absolute left-1 top-1 rounded bg-black/70 px-1.5 text-[10px] font-medium text-white">
+                              {i + 1}
+                            </span>
+                            {u === job.qr_code_url && (
+                              <span className="absolute bottom-1 right-1 rounded bg-amber-500 px-1.5 text-[10px] font-medium text-white">
+                                QR
+                              </span>
+                            )}
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {job.caption && (
                     <p className="mb-3 whitespace-pre-wrap break-words text-sm text-gray-800">
                       {job.caption}
                     </p>
-                  )}
-
-                  {job.media_url && (
-                    <a
-                      href={job.media_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="mb-3 block truncate text-xs text-blue-600 underline"
-                    >
-                      媒體：{job.media_url}
-                    </a>
                   )}
 
                   {job.last_error && (

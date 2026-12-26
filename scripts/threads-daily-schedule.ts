@@ -62,6 +62,19 @@ interface PoolItem {
    *    沒有 slot 時用它推導；有 slot 時 slot 優先。
    */
   scheduled_time?: string | null;
+  /**
+   * 內容類型 ⭐ 2026-12-26
+   *   'culture' = 文化／知識篇（主力，每天產出）
+   *   'product' = 產品篇（每兩天一則，降低廣告抗拒）
+   */
+  content_type?: 'culture' | 'product' | null;
+  /**
+   * 多圖輪播 ⭐ 2026-12-26
+   *   圖片網址陣列，順序 = 輪播順序。>= 2 張 → 走 Threads CAROUSEL。
+   */
+  media_urls?: string[] | null;
+  /** 賣場 QR Code ⭐ 2026-12-26（產品篇的最後一張圖） */
+  qr_code_url?: string | null;
   /** 是否為輪播圖集（多圖 → 取第一張，其餘走串文） */
   carousel?: boolean;
   /**
@@ -202,16 +215,45 @@ async function main() {
   }
 
   // ── 挑今天的項目 ──
+  //
+  // ⭐ 2026-12-26 內容策略（爆款目標）：
+  //   - 文化／知識篇是主力，每天都要有
+  //   - 產品篇每 N 天才出一則（避免觀眾對廣告產生抗拒）
+  //   - 一天最多 MAX_PER_DAY 則
+  //
+  // 實作：先用 dayIndex 決定「今天該不該有產品篇」，
+  //      再從兩個子池（culture / product）分別輪替取用。
   const need = MAX_PER_DAY - alreadyToday.length;
   const base = dayIndex(now);
+
+  const cultureItems = items.filter((i) => (i.content_type ?? 'product') === 'culture');
+  const productItems = items.filter((i) => (i.content_type ?? 'product') === 'product');
+
+  // 每 PRODUCT_EVERY_N 天出一則產品篇（預設 2 = 每兩天一則）
+  const PRODUCT_EVERY_N = Number(process.env.THREADS_PRODUCT_EVERY_N ?? 2);
+  const wantProduct =
+    productItems.length > 0 && base % PRODUCT_EVERY_N === 0;
+
   const picked: Array<{ item: PoolItem; when: Date }> = [];
 
-  for (let i = 0; i < need; i++) {
-    // 從內容池輪替，跳過今天已用的
-    const item = items[(base + i) % items.length];
+  // ── 選取：文化篇優先，產品篇依週期插入 ──
+  const queue: PoolItem[] = [];
+
+  if (wantProduct && productItems.length > 0) {
+    // 產品篇排在當天的最後一格（早上文化、晚上產品 → 不會一開頭就像廣告）
+    const p = productItems[base % productItems.length];
+    queue.push(p);
+  }
+  for (let i = 0; i < cultureItems.length; i++) {
+    queue.push(cultureItems[(base + i) % cultureItems.length]);
+  }
+
+  let qi = 0;
+  while (picked.length < need && qi < queue.length) {
+    const item = queue[qi++];
     if (picked.some((p) => p.item.id === item.id)) continue;
 
-    const slotDef = SLOTS[i % SLOTS.length];
+    const slotDef = SLOTS[picked.length % SLOTS.length];
     const when = new Date(now);
 
     // ⚠️ 2026-12-25：優先用 item 自己的 scheduled_time（內容池 v4 格式），
@@ -241,6 +283,9 @@ async function main() {
     picked.push({ item, when });
   }
 
+  // 依時間排序（產品篇排在後面）
+  picked.sort((a, b) => a.when.getTime() - b.when.getTime());
+
   // ── 建立 draft ──
   const created: Array<{ id: number; item: string; scheduled_for: string }> = [];
 
@@ -251,6 +296,10 @@ async function main() {
         target_account_id: threadsId,
         media_url: item.media_url ?? item.mediaUrl ?? null,
         media_path: item.media_path ?? item.mediaPath ?? null,
+        // ⭐ 2026-12-26：多圖輪播 + QR Code + 內容類型
+        media_urls: item.media_urls ?? null,
+        qr_code_url: item.qr_code_url ?? null,
+        content_type: item.content_type ?? 'product',
         // caption 前綴標記：讓之後能辨識、也能避免重複
         caption: `${DRAFT_MARKER} ${item.caption}`,
       });

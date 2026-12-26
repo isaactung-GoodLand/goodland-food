@@ -51,6 +51,22 @@ export interface PublishJob {
   target_account_id: string; // Page id / IG id / Threads user id
   media_path: string | null; // 本地路徑
   media_url: string | null; // 公開 URL(IG/Threads 必填)
+  /**
+   * ⭐ 2026-12-26：多圖輪播（Threads CAROUSEL）。
+   *   圖片網址陣列，順序 = 輪播順序。空陣列 = 單圖（用 media_url）。
+   *   ⚠️ 單圖貼文的 media_url 仍然要填（相容舊邏輯與舊資料）。
+   */
+  media_urls: string[];
+  /**
+   * ⭐ 2026-12-26：賣場 QR Code 圖網址。
+   *   產品篇貼文的最後一張圖（會被自動附加到 media_urls 尾端）。
+   */
+  qr_code_url: string | null;
+  /**
+   * ⭐ 2026-12-26：內容類型。
+   *   'culture' = 文化／知識篇（主力）；'product' = 產品篇（含 QR Code）。
+   */
+  content_type: string;
   caption: string;
   status: PublishStatus;
   attempts: number;
@@ -93,6 +109,15 @@ export interface CreateDraftInput {
   target_account_id: string;
   media_path?: string | null;
   media_url?: string | null;
+  /**
+   * ⭐ 2026-12-26：多圖輪播（Threads CAROUSEL）。順序 = 輪播順序。
+   *   會自動把 qr_code_url 附加到最後（若未重複）。
+   */
+  media_urls?: string[] | null;
+  /** ⭐ 2026-12-26：賣場 QR Code 圖（產品篇最後一張） */
+  qr_code_url?: string | null;
+  /** ⭐ 2026-12-26：'culture' | 'product' */
+  content_type?: string | null;
   caption: string;
   /**
    * 串文用：這筆要回覆哪一筆 job（主貼）。
@@ -108,6 +133,7 @@ const JOB_COLUMNS = `
   id, platform, target_account_id, media_path, media_url, caption,
   status, attempts, content_id, permalink, last_error, retryable,
   approved_at, published_at, scheduled_for, reply_to_job_id,
+  media_urls, qr_code_url, content_type,
   created_at, updated_at`;
 
 /** 確保佇列表存在(冪等)。 */
@@ -145,6 +171,23 @@ export async function ensurePublishTable(): Promise<void> {
     `ALTER TABLE social_publish_jobs
        ADD COLUMN IF NOT EXISTS reply_to_job_id INTEGER`
   );
+  // ⚠️ 2026-12-26：多圖輪播 + QR Code + 內容類型
+  await pool.query(
+    `ALTER TABLE social_publish_jobs
+       ADD COLUMN IF NOT EXISTS media_urls JSONB DEFAULT '[]'::jsonb`
+  );
+  await pool.query(
+    `ALTER TABLE social_publish_jobs
+       ADD COLUMN IF NOT EXISTS qr_code_url TEXT`
+  );
+  await pool.query(
+    `ALTER TABLE social_publish_jobs
+       ADD COLUMN IF NOT EXISTS content_type TEXT DEFAULT 'product'`
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_social_publish_jobs_type_sched
+       ON social_publish_jobs (content_type, scheduled_for)`
+  );
   await pool.query(
     `CREATE INDEX IF NOT EXISTS idx_social_publish_jobs_sched
        ON social_publish_jobs (status, scheduled_for)`
@@ -156,8 +199,9 @@ export async function createDraft(input: CreateDraftInput): Promise<PublishJob> 
   await ensurePublishTable();
   const { rows } = await pool.query(
     `INSERT INTO social_publish_jobs
-       (platform, target_account_id, media_path, media_url, caption, status, reply_to_job_id)
-     VALUES ($1, $2, $3, $4, $5, 'draft', $6)
+       (platform, target_account_id, media_path, media_url, caption, status,
+        reply_to_job_id, media_urls, qr_code_url, content_type)
+     VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7::jsonb, $8, $9)
      RETURNING ${JOB_COLUMNS}`,
     [
       input.platform,
@@ -166,9 +210,60 @@ export async function createDraft(input: CreateDraftInput): Promise<PublishJob> 
       input.media_url ?? null,
       input.caption ?? '',
       input.reply_to_job_id ?? null,
+      JSON.stringify(buildMediaUrls(input.media_urls, input.qr_code_url)),
+      input.qr_code_url ?? null,
+      input.content_type ?? 'product',
     ]
   );
-  return rows[0] as PublishJob;
+  return normalizeJob(rows[0]);
+}
+
+/**
+ * ⭐ 2026-12-26：組出實際要用的圖片清單。
+ *
+ * 規則：
+ *   1. media_urls 為主（順序即輪播順序）
+ *   2. 若為空但有 media_url → 單圖（回傳 [media_url]）
+ *   3. qr_code_url 自動附加到最後（產品篇的最後一張是賣場 QR Code）
+ *   4. 去重（保留第一次出現的位置）
+ */
+export function buildMediaUrls(
+  mediaUrls?: string[] | null,
+  qrCodeUrl?: string | null,
+  fallbackMediaUrl?: string | null
+): string[] {
+  const list: string[] = [];
+  const push = (u: string | null | undefined) => {
+    if (u && u.trim() && !list.includes(u.trim())) list.push(u.trim());
+  };
+
+  for (const u of mediaUrls ?? []) push(u);
+  if (list.length === 0) push(fallbackMediaUrl);
+  push(qrCodeUrl); // QR Code 一律放最後
+
+  return list;
+}
+
+/** ⭐ 2026-12-26：把 DB 回傳的 jsonb 欄位轉成 TS 型別。 */
+export function normalizeJob(row: Record<string, unknown>): PublishJob {
+  let mediaUrls: string[] = [];
+  const raw = row.media_urls;
+  if (Array.isArray(raw)) {
+    mediaUrls = raw.map((v) => String(v)).filter(Boolean);
+  } else if (typeof raw === 'string' && raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) mediaUrls = parsed.map((v) => String(v)).filter(Boolean);
+    } catch {
+      mediaUrls = [];
+    }
+  }
+  return {
+    ...(row as unknown as PublishJob),
+    media_urls: mediaUrls,
+    qr_code_url: row.qr_code_url ? String(row.qr_code_url) : null,
+    content_type: row.content_type ? String(row.content_type) : 'product',
+  };
 }
 
 /**
@@ -217,7 +312,7 @@ export async function approve(
   if (rows.length === 0) {
     throw new Error(`無法核准:job ${id} 不存在或狀態不為 draft/rejected`);
   }
-  return rows[0] as PublishJob;
+  return normalizeJob(rows[0]);
 }
 
 /**
@@ -280,7 +375,7 @@ export async function reject(id: number, reason?: string): Promise<PublishJob> {
   if (rows.length === 0) {
     throw new Error(`無法退回:job ${id} 不存在或狀態不為 draft/approved`);
   }
-  return rows[0] as PublishJob;
+  return normalizeJob(rows[0]);
 }
 
 /** 列出佇列(可依狀態過濾)。 */
@@ -304,7 +399,7 @@ export async function listJobs(
           LIMIT $1`,
         [capped]
       );
-  return rows as PublishJob[];
+  return rows.map((r) => normalizeJob(r));
 }
 
 /** 取單一 job。 */
@@ -314,7 +409,7 @@ export async function getJob(id: number): Promise<PublishJob | null> {
     `SELECT ${JOB_COLUMNS} FROM social_publish_jobs WHERE id = $1`,
     [id]
   );
-  return rows.length ? (rows[0] as PublishJob) : null;
+  return rows.length ? normalizeJob(rows[0]) : null;
 }
 
 /**
@@ -389,7 +484,7 @@ export async function claimDue(
       RETURNING ${JOB_COLUMNS}`,
     [capped, ...params]
   );
-  return rows as PublishJob[];
+  return rows.map((r) => normalizeJob(r));
 }
 
 /** 發布成功:記 content_id / permalink / 發布時間。 */

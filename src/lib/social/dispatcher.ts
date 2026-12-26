@@ -54,6 +54,8 @@ import {
 import { publishFacebookReel } from '@/lib/social/publish-facebook';
 import { publishInstagramReel } from '@/lib/social/publish-instagram';
 import { publishThreadsPost } from '@/lib/social/publish-threads';
+// ⭐ 2026-12-26：多圖輪播發布（CAROUSEL）
+import { publishThreadsCarousel } from '@/lib/social/publish-threads-carousel';
 import { checkForPlatform, probeVideo } from '@/lib/social/video-spec';
 
 // ─────────────────────────────────────────────────────────────
@@ -250,6 +252,26 @@ async function callPublisher(
   const caption = job.caption ?? '';
   const hasVideo = !!job.media_url && /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_url);
   const hasImage = !!job.media_url && /\.(jpe?g|png|webp|gif)(\?|$)/i.test(job.media_url);
+
+  // ⭐ 2026-12-26：多圖輪播（CAROUSEL）
+  //
+  // 官方規格：每張圖建一個子容器（is_carousel_item=true），
+  //          再建一個 media_type=CAROUSEL 的容器把 children 串起來。
+  // 限制：2–20 張，輪播算 1 則貼文。
+  //
+  // ⚠️ 只有「圖片」能進輪播（影片+圖片混合官方也支援，但本專案先只做圖片）。
+  const mediaUrls = Array.isArray(job.media_urls) ? job.media_urls.filter(Boolean) : [];
+  if (mediaUrls.length >= 2) {
+    const allImages = mediaUrls.every((u) => /\.(jpe?g|png|webp|gif)(\?|$)/i.test(u));
+    if (allImages) {
+      return await publishThreadsCarousel({
+        threadsUserId: accountId,
+        token,
+        imageUrls: mediaUrls,
+        text: caption,
+      });
+    }
+  }
 
   // ── 串文：要回覆哪一則 ──
   //
