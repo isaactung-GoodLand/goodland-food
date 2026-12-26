@@ -105,9 +105,9 @@ pages_show_list / public_profile 這三個必給的）。
       <code style="display:inline;padding:2px 6px">pages_manage_metadata</code>、
       <code style="display:inline;padding:2px 6px">pages_manage_read_engagement</code>、
       <code style="display:inline;padding:2px 6px">pages_read_engagement</code></li>
-  <li>左側 <strong>商家專用 Facebook 登入</strong> → <strong>快進入門</strong>（Quickstart）
-      <br><small>⚠️ <strong>組態不在「設定」頁！</strong> 官方：點 Settings 或 Quickstart 後，按頁面<strong>最上方</strong>的「Get started with Facebook Login for Business」按鈕 → 才會出現 <strong>Create configuration</strong>。</small></li>
-  <li>按該按鈕 → <strong>建立其他組態 / Create configuration</strong>：
+  <li>左側 <strong>商家專用 Facebook 登入</strong> → 底下第 <strong>3</strong> 項 <strong>「設定」</strong>（= 英文 <strong>Configurations</strong>）
+      <br><small>⚠️ <strong>別選錯！</strong>左側 4 項依序是：<strong>設定</strong>(Settings)／<strong>快進入門</strong>(Quickstart，加登入按鈕用)／<strong>設定</strong>(Configurations ← 組態在這)／<strong>範本</strong>(Templates)。<br>官方文件這三項在 <code style="display:inline;padding:2px 6px">pages-use-case.md</code> 分別是 Settings / Quickstart / Configurations，<strong>中文都翻成「設定」</strong>，所以要看位置分辨。</small></li>
+  <li>在組態頁 → <strong>建立其他組態 / + Create configuration</strong>：
       <ul>
         <li>名稱隨意（例如 goodland-page）</li>
         <li>access token type → <strong>User access token</strong>（你要的是自己的粉專）</li>
@@ -131,13 +131,12 @@ pages_show_list / public_profile 這三個必給的）。
 <div class="box">
 <label>後台英文對照表 · 照這個找就不會卡</label>
 <code>左側導覽列（商家專用 Facebook 登入）→ Facebook Login for Business
-  ├ 設定         → Settings
-  ├ 快進入門     → Quickstart      ← 組態在這裡
-  ├ 設定         → Settings
-  └ 範本         → Templates
+  ├ 1. 設定     → Settings        （Redirect URI、Client OAuth 設定）
+  ├ 2. 快進入門 → Quickstart      （加 Facebook 登入按鈕用，不是這個）
+  ├ 3. 設定     → Configurations  ← ★ 組態在這（第 3 項）
+  └ 4. 範本     → Templates
 
 要找的 use case（英文）→ Manage everything on your Page
-要按的按鈕（英文）    → Get started with Facebook Login for Business
 建立組態（英文）      → + Create configuration
 權限頁（完整清單）    → Review &gt; App Review → Edit
 
@@ -145,7 +144,7 @@ pages_show_list / public_profile 這三個必給的）。
                     → pages_manage_metadata
                     → pages_manage_read_engagement
                     → pages_read_engagement</code>
-<small>「Manage everything on your Page」的 Customize 頁只會顯示 business_management / pages_show_list / public_profile 這三個必給的 —— 看不到 pages_manage_posts 是正常的，完整清單在 App Review → Edit 那頁。</small>
+<small>⚠️ 中文介面把 Settings 和 Configurations 都翻成「設定」—— 要看<strong>位置</strong>分辨（第 1 項 vs 第 3 項）。<br>「Manage everything on your Page」的 Customize 頁只會顯示 business_management / pages_show_list / public_profile 這三個必給的 —— 看不到 pages_manage_posts 是正常的，完整清單在 App Review → Edit 那頁。</small>
 </div>
 
 <div class="box">
