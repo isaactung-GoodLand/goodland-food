@@ -523,12 +523,20 @@ export default function SocialDraftsPage() {
               文字與配圖都可以先改、改完按「儲存修改」，再排定時間核准。
             </p>
           </div>
-          <button
-            onClick={load}
-            className="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
-          >
-            重新載入
-          </button>
+          <div className="flex gap-2">
+            <a
+              href="/admin/social/calendar"
+              className="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+            >
+              📅 行事曆
+            </a>
+            <button
+              onClick={load}
+              className="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+            >
+              重新載入
+            </button>
+          </div>
         </header>
 
         {/* 篩選列 */}

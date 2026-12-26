@@ -363,6 +363,56 @@ export async function approve(
 }
 
 /**
+ * ⭐ 2026-12-26：改排定時間（不重新核准）。
+ *
+ * 為什麼需要：
+ *   原本只有 approve() 能設定 scheduled_for → 已核准的貼文**排定後**就不能再改。
+ *   但實際運作常常是「核准了，後來發現時間要調」→ 需要一條改時間的路徑。
+ *
+ * ⚠️ 安全規則：
+ *   - 只接受 draft / rejected / approved
+ *     （publishing / published 一律拒絕 —— 那可能已經送出去了）
+ *   - 新時間**不得早於當下**（否則會立刻被 dispatcher 取走，
+ *     等於繞過人工覆核的節奏控制）
+ *   - 違反時直接丟錯，不做靜默修正
+ *
+ * ⚠️ 對回覆（reply）不適用：
+ *   回覆的時間是「主貼發布時間 + reply_after_seconds」算出來的，
+ *   不是自己排的 → 改它沒意義（真正要改的是主貼或 delay）。
+ */
+export async function reschedule(
+  id: number,
+  scheduledFor: Date | null
+): Promise<PublishJob> {
+  await ensurePublishTable();
+
+  if (scheduledFor != null) {
+    if (!(scheduledFor instanceof Date) || Number.isNaN(scheduledFor.getTime())) {
+      throw new Error('排定時間格式無效');
+    }
+    if (scheduledFor.getTime() < Date.now() - 1000) {
+      throw new Error('排定時間不得早於當下');
+    }
+  }
+
+  const { rows } = await pool.query(
+    `UPDATE social_publish_jobs
+        SET scheduled_for = $2, updated_at = NOW()
+      WHERE id = $1
+        AND status IN ('draft', 'rejected', 'approved')
+        AND reply_to_job_id IS NULL
+      RETURNING ${JOB_COLUMNS}`,
+    [id, scheduledFor ? scheduledFor.toISOString() : null]
+  );
+  if (rows.length === 0) {
+    throw new Error(
+      `無法改時間：job ${id} 不存在、狀態不可改、或它是回覆（回覆時間由主貼決定）`
+    );
+  }
+  return normalizeJob(rows[0]);
+}
+
+/**
  * 核准前的檢查 —— 內容能不能被核准?
  *
  * 規則:
@@ -373,11 +423,22 @@ export async function approve(
  * 回傳 { ok, reason? }。ok=false 時 reason 說明原因。
  */
 export function validateForApproval(
-  job: Pick<PublishJob, 'platform' | 'caption' | 'media_url' | 'media_path'>,
+  job: Pick<
+    PublishJob,
+    'platform' | 'caption' | 'media_url' | 'media_path'
+  > &
+    Partial<Pick<PublishJob, 'media_urls'>>,
   scheduledFor?: Date | null
 ): { ok: boolean; reason?: string } {
   const hasCaption = !!(job.caption ?? '').trim();
-  const hasMedia = !!(job.media_url || job.media_path);
+  // ⚠️ 2026-12-26：媒體要看三個地方，不是只看 media_url。
+  //   media_urls 是「最終輪播順序」的單一事實來源（createDraft / updateDraft
+  //   都用它），有些草稿只填 media_urls 而 media_url 沒同步到 → 誤判「沒媒體」。
+  const hasMedia = !!(
+    job.media_url ||
+    job.media_path ||
+    (job.media_urls && job.media_urls.length > 0)
+  );
 
   if (!hasCaption && !hasMedia) {
     return { ok: false, reason: '內容為空（caption 與 media 皆無），無可發布' };

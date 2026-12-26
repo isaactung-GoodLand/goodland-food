@@ -1,0 +1,458 @@
+'use client';
+
+/**
+ * 社群貼文行事曆
+ *
+ * 路由：/admin/social/calendar
+ *
+ * ⭐ 2026-12-26：Isaac 要求
+ *   - 「建立一個行事曆，把所有排定發送的文章都按照時程排在上面」
+ *   - 「還要可以調整送出時間」
+ *
+ * 功能：
+ *   - 月視圖：每天一個格子，格子裡列出當天排定的貼文
+ *   - 上一個月 / 下一個月 / 回到本月
+ *   - 點貼文 → 可以直接改送出時間（datetime-local）
+ *   - 改完立即寫進 DB（POST /admin/api/social/schedule）
+ *
+ * ⚠️ 只顯示「有排定時間」的貼文。沒有時間的（draft 未排程）不在行事曆上，
+ *    但會列在下方「未排程」清單 → 提醒 Isaac 還沒排。
+ */
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+
+interface CalendarItem {
+  id: number;
+  platform: string;
+  status: string;
+  content_type: string;
+  caption: string;
+  scheduled_for: string | null;
+  created_at: string;
+  approved_at: string | null;
+  published_at: string | null;
+  reply_to_job_id: number | null;
+  reply_after_seconds: number | null;
+  reply_style: string | null;
+  has_media: boolean;
+  media_is_video: boolean;
+}
+
+const PLATFORM_LABEL: Record<string, string> = {
+  threads: 'Threads',
+  facebook: 'Facebook',
+  instagram: 'Instagram',
+};
+
+const STATUS_STYLE: Record<string, string> = {
+  draft: 'bg-gray-100 text-gray-700 border-gray-200',
+  rejected: 'bg-red-50 text-red-700 border-red-200',
+  approved: 'bg-green-50 text-green-700 border-green-200',
+  publishing: 'bg-blue-50 text-blue-700 border-blue-200',
+  published: 'bg-purple-50 text-purple-700 border-purple-200',
+  needs_review: 'bg-amber-50 text-amber-800 border-amber-200',
+};
+
+const STATUS_LABEL: Record<string, string> = {
+  draft: '草稿',
+  rejected: '已退回',
+  approved: '已核准',
+  publishing: '發送中',
+  published: '已發布',
+  needs_review: '待處理',
+};
+
+const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
+
+/** 把 Date 轉成 datetime-local 需要的格式（本地時區） */
+function toLocalInput(iso: string | null): string {
+  const d = iso ? new Date(iso) : new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** 行事曆格子的日期 key（本地時區 YYYY-MM-DD） */
+function dayKey(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function fmtTime(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** 貼文的第一行（當標題用） */
+function firstLine(caption: string, max = 24): string {
+  const line = caption.split('\n').find((l) => l.trim()) ?? '';
+  return line.length > max ? `${line.slice(0, max)}…` : line;
+}
+
+export default function SocialCalendarPage() {
+  /** 行事曆目前顯示的月份（該月 1 號） */
+  const [month, setMonth] = useState<Date>(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  });
+  const [items, setItems] = useState<CalendarItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<number | null>(null);
+  /** 正在改時間的貼文 id */
+  const [editing, setEditing] = useState<number | null>(null);
+  /** 改時間的輸入值 */
+  const [editValue, setEditValue] = useState<string>('');
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const r = await fetch('/admin/api/social/calendar');
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '載入失敗');
+      setItems(data.items || []);
+    } catch (e: any) {
+      setError(e.message || '載入失敗');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  /** 依日期分組 */
+  const byDay = useMemo(() => {
+    const map = new Map<string, CalendarItem[]>();
+    for (const it of items) {
+      if (!it.scheduled_for) continue;
+      const k = dayKey(new Date(it.scheduled_for));
+      const list = map.get(k) ?? [];
+      list.push(it);
+      map.set(k, list);
+    }
+    return map;
+  }, [items]);
+
+  /** 這個月的格子（含前後補滿 6 週） */
+  const cells = useMemo(() => {
+    const first = new Date(month.getFullYear(), month.getMonth(), 1);
+    const start = new Date(first);
+    start.setDate(1 - first.getDay());
+    const out: { key: string; day: number; inMonth: boolean; today: boolean }[] = [];
+    const todayKey = dayKey(new Date());
+    for (let i = 0; i < 42; i++) {
+      const d = new Date(start);
+      d.setDate(start.getDate() + i);
+      out.push({
+        key: dayKey(d),
+        day: d.getDate(),
+        inMonth: d.getMonth() === month.getMonth(),
+        today: dayKey(d) === todayKey,
+      });
+    }
+    return out;
+  }, [month]);
+
+  /** 沒有排定時間的貼文 */
+  const unscheduled = useMemo(
+    () => items.filter((it) => !it.scheduled_for && it.status !== 'published'),
+    [items]
+  );
+
+  const startEdit = (it: CalendarItem) => {
+    setEditing(it.id);
+    setEditValue(toLocalInput(it.scheduled_for));
+  };
+
+  const saveTime = async (it: CalendarItem) => {
+    setBusyId(it.id);
+    setError(null);
+    try {
+      const r = await fetch('/admin/api/social/schedule', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: it.id, scheduled_for: new Date(editValue).toISOString() }),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '改時間失敗');
+      setEditing(null);
+      await load();
+    } catch (e: any) {
+      setError(e.message || '改時間失敗');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const prevMonth = () =>
+    setMonth((m) => new Date(m.getFullYear(), m.getMonth() - 1, 1));
+  const nextMonth = () =>
+    setMonth((m) => new Date(m.getFullYear(), m.getMonth() + 1, 1));
+  const thisMonth = () => {
+    const now = new Date();
+    setMonth(new Date(now.getFullYear(), now.getMonth(), 1));
+  };
+
+  const monthLabel = `${month.getFullYear()} 年 ${month.getMonth() + 1} 月`;
+  const monthCount = useMemo(
+    () =>
+      items.filter(
+        (it) =>
+          it.scheduled_for &&
+          new Date(it.scheduled_for).getMonth() === month.getMonth() &&
+          new Date(it.scheduled_for).getFullYear() === month.getFullYear()
+      ).length,
+    [items, month]
+  );
+
+  return (
+    <div className="mx-auto max-w-6xl p-4">
+      <div className="mb-4 flex items-center justify-between">
+        <div>
+          <h1 className="text-lg font-bold">社群貼文行事曆</h1>
+          <p className="text-xs text-gray-500">
+            {monthLabel} · 本月 {monthCount} 則排定
+            {unscheduled.length > 0 && ` · ⚠️ ${unscheduled.length} 則尚未排時間`}
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <button
+            onClick={prevMonth}
+            className="rounded border border-gray-300 bg-white px-2 py-1 text-sm hover:bg-gray-50"
+          >
+            ← 上月
+          </button>
+          <button
+            onClick={thisMonth}
+            className="rounded border border-gray-300 bg-white px-2 py-1 text-sm hover:bg-gray-50"
+          >
+            本月
+          </button>
+          <button
+            onClick={nextMonth}
+            className="rounded border border-gray-300 bg-white px-2 py-1 text-sm hover:bg-gray-50"
+          >
+            下月 →
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="mb-3 rounded border border-red-300 bg-red-50 p-2 text-sm text-red-700">
+          {error}
+        </div>
+      )}
+
+      {loading ? (
+        <p className="py-8 text-center text-sm text-gray-500">載入中…</p>
+      ) : (
+        <>
+          {/* 星期列 */}
+          <div className="mb-1 grid grid-cols-7 gap-1 text-center text-xs font-medium text-gray-500">
+            {WEEKDAYS.map((w) => (
+              <div key={w}>週{w}</div>
+            ))}
+          </div>
+
+          {/* 月曆格 */}
+          <div className="grid grid-cols-7 gap-1">
+            {cells.map((c) => {
+              const list = byDay.get(c.key) ?? [];
+              return (
+                <div
+                  key={c.key}
+                  className={`min-h-[104px] rounded border p-1 ${
+                    c.inMonth ? 'border-gray-200 bg-white' : 'border-gray-100 bg-gray-50'
+                  } ${c.today ? 'ring-2 ring-blue-300' : ''}`}
+                >
+                  <div
+                    className={`mb-1 text-right text-[11px] ${
+                      c.today ? 'font-bold text-blue-600' : c.inMonth ? 'text-gray-600' : 'text-gray-300'
+                    }`}
+                  >
+                    {c.day}
+                  </div>
+                  <div className="space-y-1">
+                    {list.map((it) => (
+                      <div
+                        key={it.id}
+                        className={`rounded border px-1 py-0.5 text-[10px] leading-tight ${
+                          STATUS_STYLE[it.status] ?? 'bg-gray-50 text-gray-600 border-gray-200'
+                        }`}
+                        title={`#${it.id} ${PLATFORM_LABEL[it.platform] ?? it.platform} · ${
+                          STATUS_LABEL[it.status] ?? it.status
+                        }${it.content_type === 'culture' ? ' · 文化篇' : ' · 產品篇'}`}
+                      >
+                        <div className="flex items-center gap-1">
+                          <span className="font-mono">
+                            {fmtTime(it.scheduled_for)}
+                          </span>
+                          {it.reply_to_job_id && (
+                            <span title="自回串" className="text-[9px]">
+                              ↩
+                            </span>
+                          )}
+                          <span className="truncate">{firstLine(it.caption, 12)}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 未排程清單 */}
+          {unscheduled.length > 0 && (
+            <div className="mt-5 rounded border border-amber-200 bg-amber-50 p-3">
+              <h2 className="mb-2 text-sm font-medium text-amber-900">
+                ⚠️ 尚未排定時間（{unscheduled.length} 筆）— 請在審核台排程
+              </h2>
+              <div className="space-y-1">
+                {unscheduled.map((it) => (
+                  <div
+                    key={it.id}
+                    className="flex items-center justify-between rounded bg-white px-2 py-1 text-xs"
+                  >
+                    <span>
+                      <span className="font-mono text-gray-500">#{it.id}</span>{' '}
+                      {PLATFORM_LABEL[it.platform] ?? it.platform} ·{' '}
+                      {firstLine(it.caption, 40)}
+                    </span>
+                    <a
+                      href="/admin/social"
+                      className="rounded border border-gray-300 px-2 py-0.5 hover:bg-gray-50"
+                    >
+                      去排程
+                    </a>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 改時間面板 */}
+          {editing !== null && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
+              <div className="w-[380px] rounded-lg bg-white p-4 shadow-lg">
+                <h2 className="mb-3 text-sm font-bold">
+                  調整送出時間 #{editing}
+                </h2>
+                <label className="mb-1 block text-xs text-gray-600">
+                  新的送出時間（本地時區）
+                </label>
+                <input
+                  type="datetime-local"
+                  value={editValue}
+                  onChange={(e) => setEditValue(e.target.value)}
+                  className="w-full rounded border border-gray-300 px-2 py-1.5 text-sm"
+                />
+                <p className="mt-2 text-[11px] text-gray-500">
+                  ⚠️ 時間不得早於當下（後端會擋）。改時間不需要重新核准。
+                </p>
+                <div className="mt-3 flex justify-end gap-2">
+                  <button
+                    onClick={() => setEditing(null)}
+                    className="rounded border border-gray-300 px-3 py-1 text-sm hover:bg-gray-50"
+                  >
+                    取消
+                  </button>
+                  <button
+                    onClick={() => {
+                      const it = items.find((x) => x.id === editing);
+                      if (it) saveTime(it);
+                    }}
+                    disabled={busyId !== null}
+                    className="rounded bg-blue-600 px-3 py-1 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    {busyId !== null ? '儲存中…' : '儲存'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 詳細清單（可點來改時間） */}
+          <div className="mt-5">
+            <h2 className="mb-2 text-sm font-bold">本月排定明細</h2>
+            <div className="overflow-x-auto rounded border border-gray-200">
+              <table className="w-full text-xs">
+                <thead className="bg-gray-50 text-left">
+                  <tr>
+                    <th className="px-2 py-1.5">時間</th>
+                    <th className="px-2 py-1.5">#</th>
+                    <th className="px-2 py-1.5">平台</th>
+                    <th className="px-2 py-1.5">狀態</th>
+                    <th className="px-2 py-1.5">內容</th>
+                    <th className="px-2 py-1.5">媒體</th>
+                    <th className="px-2 py-1.5">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items
+                    .filter(
+                      (it) =>
+                        it.scheduled_for &&
+                        new Date(it.scheduled_for).getMonth() === month.getMonth() &&
+                        new Date(it.scheduled_for).getFullYear() === month.getFullYear()
+                    )
+                    .sort((a, b) =>
+                      String(a.scheduled_for).localeCompare(String(b.scheduled_for))
+                    )
+                    .map((it) => (
+                      <tr key={it.id} className="border-t border-gray-100">
+                        <td className="whitespace-nowrap px-2 py-1.5 font-mono">
+                          {new Date(it.scheduled_for!).toLocaleString('zh-TW', {
+                            month: '2-digit',
+                            day: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </td>
+                        <td className="px-2 py-1.5 font-mono text-gray-500">{it.id}</td>
+                        <td className="px-2 py-1.5">
+                          {PLATFORM_LABEL[it.platform] ?? it.platform}
+                        </td>
+                        <td className="px-2 py-1.5">
+                          <span
+                            className={`rounded border px-1 ${
+                              STATUS_STYLE[it.status] ?? ''
+                            }`}
+                          >
+                            {STATUS_LABEL[it.status] ?? it.status}
+                          </span>
+                        </td>
+                        <td className="max-w-[280px] truncate px-2 py-1.5">
+                          {firstLine(it.caption, 40)}
+                        </td>
+                        <td className="px-2 py-1.5">
+                          {it.media_is_video ? '影片' : it.has_media ? '圖片' : '純文字'}
+                        </td>
+                        <td className="px-2 py-1.5">
+                          <button
+                            onClick={() => startEdit(it)}
+                            className="rounded border border-gray-300 px-2 py-0.5 hover:bg-gray-50"
+                          >
+                            改時間
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+            {items.filter((it) => it.scheduled_for).length === 0 && (
+              <p className="py-4 text-center text-xs text-gray-500">
+                還沒有任何排定的貼文
+              </p>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
