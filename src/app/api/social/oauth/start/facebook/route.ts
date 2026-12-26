@@ -85,24 +85,27 @@ small{color:#9aa0a6;font-size:12px}
 </div>
 
 <div class="ok">
-<strong>先看這裡：</strong>App #3 走的是 <strong>use case / configuration</strong> 模式
-（<code style="display:inline;padding:2px 6px">GET /{app_id}/permissions</code> 會回空），
-所以 <code style="display:inline;padding:2px 6px">pages_*</code> 權限
-<strong>不在「App 權限及審核」頁</strong>，要在 use case 的 configuration 裡勾。
+<strong>關鍵：</strong><code style="display:inline;padding:2px 6px">pages_manage_posts</code> 在
+<strong>左側選單「Review &gt; App Review」→「Edit」</strong> 的權限清單裡，
+<strong>不在</strong> use case 的 Customize 頁（那頁只有 business_management /
+pages_show_list / public_profile 這三個必給的）。
+<br><br>
+而且 <strong>Standard Access 就夠，不用審核、不用 Business Verification</strong> ——
+只要你的帳號在 App 上有 role，且對該粉專有 CREATE_CONTENT task。
 </div>
 
 <div class="box">
 <label>方式 A（推薦）· 你從後台複製的 Login URL</label>
 <ol>
-  <li>開 <a href="https://developers.facebook.com/apps/1878093520178299/use_cases/" target="_blank">Use cases</a></li>
-  <li>找 <strong>「管理粉專的所有內容」</strong>（Manage everything on your Page）→ <strong>Customize</strong></li>
-  <li><strong>API setup with Unified login</strong> → <strong>Configure your app</strong></li>
-  <li><strong>Edit permissions</strong> → 勾 <code style="display:inline;padding:2px 6px">pages_show_list</code>、<code style="display:inline;padding:2px 6px">pages_read_engagement</code>、<code style="display:inline;padding:2px 6px">pages_manage_posts</code>、<code style="display:inline;padding:2px 6px">business_management</code></li>
-  <li><strong>Use this configuration</strong> → Redirect URL 填 <code style="display:inline;padding:2px 6px">${REDIRECT}</code> → <strong>Save</strong></li>
-  <li>複製 <strong>Login URL</strong> → 貼到下面輸入框</li>
+  <li>開 <a href="https://developers.facebook.com/apps/1878093520178299/settings/" target="_blank">App Settings</a> → 確認 App 類型是 <strong>Business</strong>、模式是 <strong>Development</strong></li>
+  <li>開 <a href="https://developers.facebook.com/apps/1878093520178299/permissions_review/" target="_blank">App Review</a>（左側選單 App Review → Edit）→ 權限清單裡勾 <code style="display:inline;padding:2px 6px">pages_manage_posts</code>（連同 <code style="display:inline;padding:2px 6px">pages_manage_metadata</code>、<code style="display:inline;padding:2px 6px">pages_manage_read_engagement</code>、<code style="display:inline;padding:2px 6px">pages_manage_engagement</code>、<code style="display:inline;padding:2px 6px">pages_read_engagement</code>）</li>
+  <li>確認 use case：<a href="https://developers.facebook.com/apps/1878093520178299/use_cases/" target="_blank">Use cases</a> → <strong>Manage everything on your Page</strong>（管理粉專的所有內容）→ Customize → permissions 有 <code style="display:inline;padding:2px 6px">business_management</code>、<code style="display:inline;padding:2px 6px">pages_show_list</code>、<code style="display:inline;padding:2px 6px">public_profile</code></li>
+  <li><strong>Facebook Login for Business</strong> → Settings → Redirect URI 填 <code style="display:inline;padding:2px 6px">${REDIRECT}</code> → Check URI → Save</li>
+  <li>若已有 configuration，直接用它的 <strong>Login URL</strong>；沒有就 Create new configuration → 複製 Login URL</li>
 </ol>
 <div class="pick">
-  <a class="btn ghost" href="https://developers.facebook.com/apps/1878093520178299/use_cases/" target="_blank">開 Use cases 頁 ↗</a>
+  <a class="btn ghost" href="https://developers.facebook.com/apps/1878093520178299/permissions_review/" target="_blank">開 App Review 權限頁 ↗</a>
+  <a class="btn ghost" href="https://developers.facebook.com/apps/1878093520178299/use_cases/" target="_blank">開 Use cases ↗</a>
 </div>
 </div>
 
