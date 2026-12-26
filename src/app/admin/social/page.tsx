@@ -10,32 +10,45 @@
  *   - 點「核准」才會把狀態改成 approved，dispatcher 才可能送出去
  *   - 排定時間不得早於當下（後端會擋，前端也擋）
  *
- * ⭐ 2026-12-26 升級：
- *   - 多圖輪播預覽（media_urls，順序即輪播順序）
- *   - QR Code 標示（產品篇最後一張 = 賣場 QR Code）
- *   - 內容類型標籤（culture 文化篇 / product 產品篇）
- *   - 篩選器（全部 / 文化篇 / 產品篇 / 待發 / 已退回）
+ * ⭐ 2026-12-26 升級：可編輯
+ *   - 貼文文字可直接改（textarea），即時顯示 bytes 計數
+ *     （Threads 上限 500 bytes；中文字 3 bytes、emoji 4 bytes）
+ *   - 配圖可「替換」（上傳新圖）、「刪除」、「左右調順序」
+ *   - QR Code 固定在最後一張，可單獨替換
+ *   - 改完要按「儲存修改」才會寫進 DB；未儲存前不影響核准
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 interface DraftJob {
   id: number;
   platform: 'facebook' | 'instagram' | 'threads';
   target_account_id: string;
   caption: string;
+  /** 實際會發出去的位元組數（已剝掉排程 marker） */
+  caption_bytes: number;
+  /** 該平台文字上限（bytes） */
+  text_limit: number;
   media_url: string | null;
   media_path: string | null;
-  /** ⭐ 多圖輪播（順序 = 輪播順序） */
+  /** 多圖輪播（順序 = 輪播順序） */
   media_urls: string[];
-  /** ⭐ 賣場 QR Code */
+  /** 賣場 QR Code */
   qr_code_url: string | null;
-  /** ⭐ 'culture' | 'product' */
+  /** 'culture' | 'product' */
   content_type: string;
   status: string;
   scheduled_for: string | null;
   created_at: string;
   last_error: string | null;
+}
+
+/** 每張草稿的編輯狀態（未儲存）。 */
+interface EditState {
+  caption: string;
+  /** 輪播圖（不含 QR） */
+  images: string[];
+  qr: string | null;
 }
 
 const PLATFORM_LABEL: Record<string, string> = {
@@ -72,7 +85,17 @@ function toLocalInput(iso: string | null): string {
   return new Date(d.getTime() - offset).toISOString().slice(0, 16);
 }
 
-/** 取這筆草稿實際會發的圖片清單（含 QR Code 附加邏輯，與後端一致） */
+/** UTF-8 位元組數（Threads 用 bytes 算字數，中文 3 bytes） */
+function byteLen(s: string): number {
+  return new TextEncoder().encode(s).length;
+}
+
+/**
+ * 取這筆草稿實際會發的圖片清單。
+ *
+ * ⚠️ 規則必須與後端 queue.ts 的 buildMediaUrls() 一致：
+ *    media_urls 照順序 → 再 append qr_code_url → 去重。
+ */
 function effectiveImages(job: DraftJob): string[] {
   const list: string[] = [];
   const push = (u: string | null | undefined) => {
@@ -84,6 +107,32 @@ function effectiveImages(job: DraftJob): string[] {
   return list;
 }
 
+/**
+ * 排程冪等 marker（內部標記）。
+ *
+ * ⚠️ 這是 scripts/threads-daily-schedule.ts 用的冪等依據，
+ *    不是貼文內容 → **不顯示給 Isaac 看**（顯示會誤以為要發出去）。
+ *    後端會自動保留 / 剝除它。
+ */
+const DRAFT_MARKER = '[TH]';
+
+/** 顯示用：剝掉內部 marker，只留真正的貼文文字。 */
+function displayCaption(caption: string): string {
+  if (caption.startsWith(DRAFT_MARKER)) {
+    return caption.slice(DRAFT_MARKER.length).replace(/^\s+/, '');
+  }
+  return caption;
+}
+
+/** 從實際圖片清單拆出「輪播圖」與「QR」（QR 永遠是最後一張）。 */
+function splitImages(job: DraftJob): { images: string[]; qr: string | null } {
+  const all = effectiveImages(job);
+  if (job.qr_code_url && all[all.length - 1] === job.qr_code_url) {
+    return { images: all.slice(0, -1), qr: job.qr_code_url };
+  }
+  return { images: all, qr: job.qr_code_url };
+}
+
 export default function SocialDraftsPage() {
   const [jobs, setJobs] = useState<DraftJob[]>([]);
   const [loading, setLoading] = useState(true);
@@ -91,6 +140,11 @@ export default function SocialDraftsPage() {
   const [busyId, setBusyId] = useState<number | null>(null);
   const [schedules, setSchedules] = useState<Record<number, string>>({});
   const [filter, setFilter] = useState<Filter>('all');
+  /** 每張草稿的編輯狀態 */
+  const [edits, setEdits] = useState<Record<number, EditState>>({});
+  /** 正在上傳的草稿 id */
+  const [uploadingId, setUploadingId] = useState<number | null>(null);
+  const fileInputs = useRef<Record<number, HTMLInputElement | null>>({});
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -109,6 +163,14 @@ export default function SocialDraftsPage() {
         next[j.id] = j.scheduled_for ? toLocalInput(j.scheduled_for) : def;
       }
       setSchedules(next);
+      // 重置編輯狀態（以伺服器版本為準）
+      const nextEdits: Record<number, EditState> = {};
+      for (const j of list) {
+        const { images, qr } = splitImages(j);
+        // ⚠️ 顯示時剝掉內部 marker（那是排程用的，不是貼文內容）
+        nextEdits[j.id] = { caption: displayCaption(j.caption), images, qr };
+      }
+      setEdits(nextEdits);
     } catch (e: any) {
       setError(e.message || '載入失敗');
     } finally {
@@ -146,7 +208,148 @@ export default function SocialDraftsPage() {
     [jobs]
   );
 
+  /** 更新某張草稿的編輯狀態 */
+  const setEdit = useCallback(
+    (id: number, patch: Partial<EditState>) => {
+      setEdits((s) => ({ ...s, [id]: { ...s[id], ...patch } }));
+    },
+    []
+  );
+
+  /** 有沒有改動（決定要不要顯示「儲存修改」按鈕的高亮） */
+  const isDirty = useCallback(
+    (job: DraftJob): boolean => {
+      const e = edits[job.id];
+      if (!e) return false;
+      const { images, qr } = splitImages(job);
+      // ⚠️ 比較時用顯示版（已剝 marker），跟編輯狀態同一個基準
+      if (e.caption !== displayCaption(job.caption)) return true;
+      if (e.qr !== qr) return true;
+      if (e.images.length !== images.length) return true;
+      return e.images.some((u, i) => u !== images[i]);
+    },
+    [edits]
+  );
+
+  /** 儲存修改 */
+  const saveEdit = async (job: DraftJob) => {
+    const e = edits[job.id];
+    if (!e) return;
+
+    const bytes = byteLen(e.caption);
+    if (job.text_limit > 0 && bytes > job.text_limit) {
+      setError(
+        `草稿 #${job.id} 的文字是 ${bytes} bytes，超過 ${job.platform} 上限 ${job.text_limit} bytes —— 請先縮短再儲存`
+      );
+      return;
+    }
+
+    setBusyId(job.id);
+    setError(null);
+    try {
+      const r = await fetch(`/api/social/publish/${job.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          caption: e.caption,
+          media_urls: e.images,
+          qr_code_url: e.qr,
+        }),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '儲存失敗');
+      await load();
+    } catch (err: any) {
+      setError(err.message || '儲存失敗');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  /** 上傳圖片（替換某一張，或新增到輪播） */
+  const uploadImage = async (
+    job: DraftJob,
+    file: File,
+    target: { kind: 'carousel'; index: number } | { kind: 'qr' }
+  ) => {
+    setUploadingId(job.id);
+    setError(null);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const r = await fetch('/admin/api/social/upload', {
+        method: 'POST',
+        body: fd,
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '上傳失敗');
+
+      const e = edits[job.id];
+      if (!e) return;
+
+      if (target.kind === 'qr') {
+        setEdit(job.id, { qr: data.url });
+      } else {
+        const images = [...e.images];
+        if (target.index < 0 || target.index >= images.length) {
+          images.push(data.url);
+        } else {
+          images[target.index] = data.url;
+        }
+        setEdit(job.id, { images });
+      }
+    } catch (err: any) {
+      setError(err.message || '上傳失敗');
+    } finally {
+      setUploadingId(null);
+    }
+  };
+
+  /** 觸發檔案選擇框 */
+  const pickFile = (
+    job: DraftJob,
+    target: { kind: 'carousel'; index: number } | { kind: 'qr' }
+  ) => {
+    const input = fileInputs.current[job.id];
+    if (!input) return;
+    input.dataset.target = JSON.stringify(target);
+    input.value = '';
+    input.click();
+  };
+
+  /** 從 input 的 dataset 讀出目標（要替換哪一張） */
+  const readTarget = useCallback(
+    (job: DraftJob): { kind: 'carousel'; index: number } | { kind: 'qr' } | null => {
+      const raw = fileInputs.current[job.id]?.dataset.target;
+      if (!raw) return null;
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  /** 檔案選完後的處理 */
+  const onFileChosen = async (
+    job: DraftJob,
+    ev: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = ev.target.files?.[0];
+    const target = readTarget(job);
+    if (!file || !target) return;
+    await uploadImage(job, file, target);
+  };
+
   const approve = async (job: DraftJob) => {
+    // 有未儲存的修改 → 先擋下來，避免核准的是舊內容
+    if (isDirty(job)) {
+      setError(
+        `草稿 #${job.id} 有未儲存的修改 —— 請先按「儲存修改」再核准`
+      );
+      return;
+    }
     const raw = schedules[job.id];
     if (!raw) {
       setError('請設定排定時間');
@@ -182,7 +385,11 @@ export default function SocialDraftsPage() {
   };
 
   const reject = async (job: DraftJob) => {
-    if (!confirm(`退回草稿 #${job.id}？\n\n${(job.caption || '').slice(0, 60)}`)) {
+    if (
+      !confirm(
+        `退回草稿 #${job.id}？\n\n${displayCaption(job.caption || '').slice(0, 60)}`
+      )
+    ) {
       return;
     }
     setBusyId(job.id);
@@ -204,6 +411,25 @@ export default function SocialDraftsPage() {
     }
   };
 
+  /** 圖片左右移動 */
+  const moveImage = (job: DraftJob, index: number, dir: -1 | 1) => {
+    const e = edits[job.id];
+    if (!e) return;
+    const next = [...e.images];
+    const to = index + dir;
+    if (to < 0 || to >= next.length) return;
+    [next[index], next[to]] = [next[to], next[index]];
+    setEdit(job.id, { images: next });
+  };
+
+  const removeImage = (job: DraftJob, index: number) => {
+    const e = edits[job.id];
+    if (!e) return;
+    const next = [...e.images];
+    next.splice(index, 1);
+    setEdit(job.id, { images: next });
+  };
+
   const FILTERS: { key: Filter; label: string; count: number }[] = [
     { key: 'all', label: '全部', count: stats.all },
     { key: 'culture', label: '文化篇', count: stats.culture },
@@ -220,7 +446,7 @@ export default function SocialDraftsPage() {
             <h1 className="text-2xl font-bold text-gray-900">Threads 貼文審核台</h1>
             <p className="mt-1 text-sm text-gray-600">
               等待人工裁決的貼文。<strong>未按「核准」不會有任何內容被送出去。</strong>
-              多圖會以輪播形式發布，產品篇最後一張是賣場 QR Code。
+              文字與配圖都可以先改、改完按「儲存修改」，再排定時間核准。
             </p>
           </div>
           <button
@@ -264,7 +490,14 @@ export default function SocialDraftsPage() {
           <ul className="space-y-4">
             {filtered.map((job) => {
               const busy = busyId === job.id;
-              const images = effectiveImages(job);
+              const uploading = uploadingId === job.id;
+              const e = edits[job.id];
+              const dirty = isDirty(job);
+              const bytes = e ? byteLen(e.caption) : job.caption_bytes;
+              const over = job.text_limit > 0 && bytes > job.text_limit;
+              const images = e?.images ?? [];
+              const qr = e?.qr ?? null;
+
               return (
                 <li
                   key={job.id}
@@ -294,6 +527,11 @@ export default function SocialDraftsPage() {
                         輪播 {images.length} 張
                       </span>
                     )}
+                    {dirty && (
+                      <span className="rounded bg-orange-100 px-2 py-1 font-medium text-orange-800">
+                        有未儲存的修改
+                      </span>
+                    )}
                     <span className="text-gray-500">
                       建立於 {formatTime(job.created_at)}
                     </span>
@@ -304,21 +542,70 @@ export default function SocialDraftsPage() {
                     )}
                   </div>
 
-                  {/* ⭐ 多圖輪播預覽 */}
-                  {images.length > 0 && (
-                    <div className="mb-3">
-                      <div className="mb-1.5 text-xs font-medium text-gray-600">
-                        配圖（{images.length} 張，依序發布）
-                        {job.qr_code_url && (
-                          <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-amber-800">
-                            最後一張 = 賣場 QR Code
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        {images.map((u, i) => (
+                  {/* ⭐ 貼文文字（可編輯）+ 位元組計數 */}
+                  <div className="mb-4">
+                    <div className="mb-1.5 flex items-center justify-between text-xs">
+                      <span className="font-medium text-gray-600">
+                        貼文文字（可直接修改）
+                      </span>
+                      <span
+                        className={
+                          over
+                            ? 'font-semibold text-red-700'
+                            : 'text-gray-500'
+                        }
+                      >
+                        {bytes} / {job.text_limit || '∞'} bytes
+                        {over && ' ← 超過上限，無法核准'}
+                      </span>
+                    </div>
+                    <textarea
+                      value={e?.caption ?? displayCaption(job.caption)}
+                      onChange={(ev) =>
+                        setEdit(job.id, { caption: ev.target.value })
+                      }
+                      rows={8}
+                      className={
+                        over
+                          ? 'w-full rounded border border-red-400 bg-red-50 p-3 font-mono text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-red-300'
+                          : 'w-full rounded border border-gray-300 bg-white p-3 font-mono text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-gray-300'
+                      }
+                      placeholder="貼文文字…"
+                    />
+                    <p className="mt-1 text-xs text-gray-500">
+                      ⚠️ 中文字 3 bytes、emoji 4 bytes —— 500 bytes 大約只有 166 個中文字。
+                      超過上限會被擋下（不會自動截斷）。
+                    </p>
+                  </div>
+
+                  {/* ⭐ 配圖（可替換／刪除／調順序） */}
+                  <div className="mb-4">
+                    <div className="mb-1.5 flex items-center justify-between text-xs">
+                      <span className="font-medium text-gray-600">
+                        配圖（{images.length + (qr ? 1 : 0)} 張，依序發布）
+                      </span>
+                      <button
+                        onClick={() => pickFile(job, { kind: 'carousel', index: -1 })}
+                        disabled={uploading}
+                        className="rounded border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                      >
+                        + 新增配圖
+                      </button>
+                    </div>
+
+                    {images.length === 0 && !qr && (
+                      <p className="rounded border border-dashed border-gray-300 p-4 text-center text-xs text-gray-500">
+                        沒有配圖（純文字貼文）
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap gap-3">
+                      {images.map((u, i) => (
+                        <div
+                          key={`${u}-${i}`}
+                          className="w-32 rounded border border-gray-200 bg-white p-1.5"
+                        >
                           <a
-                            key={`${u}-${i}`}
                             href={u}
                             target="_blank"
                             rel="noreferrer"
@@ -329,30 +616,101 @@ export default function SocialDraftsPage() {
                             <img
                               src={u}
                               alt={`第 ${i + 1} 張配圖`}
-                              className="h-28 w-28 rounded border border-gray-200 object-cover"
-                              onError={(e) => {
-                                (e.target as HTMLImageElement).style.visibility = 'hidden';
+                              className="h-28 w-full rounded object-cover"
+                              onError={(ev) => {
+                                (ev.target as HTMLImageElement).style.visibility =
+                                  'hidden';
                               }}
                             />
                             <span className="absolute left-1 top-1 rounded bg-black/70 px-1.5 text-[10px] font-medium text-white">
                               {i + 1}
                             </span>
-                            {u === job.qr_code_url && (
-                              <span className="absolute bottom-1 right-1 rounded bg-amber-500 px-1.5 text-[10px] font-medium text-white">
-                                QR
-                              </span>
-                            )}
                           </a>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            <button
+                              onClick={() =>
+                                pickFile(job, { kind: 'carousel', index: i })
+                              }
+                              disabled={uploading}
+                              className="rounded bg-blue-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                              title="上傳新圖替換這張"
+                            >
+                              替換
+                            </button>
+                            <button
+                              onClick={() => moveImage(job, i, -1)}
+                              disabled={i === 0}
+                              className="rounded border border-gray-300 px-1.5 py-0.5 text-[10px] text-gray-700 hover:bg-gray-50 disabled:opacity-30"
+                              title="往前移"
+                            >
+                              ←
+                            </button>
+                            <button
+                              onClick={() => moveImage(job, i, 1)}
+                              disabled={i === images.length - 1}
+                              className="rounded border border-gray-300 px-1.5 py-0.5 text-[10px] text-gray-700 hover:bg-gray-50 disabled:opacity-30"
+                              title="往後移"
+                            >
+                              →
+                            </button>
+                            <button
+                              onClick={() => removeImage(job, i)}
+                              className="rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-red-700"
+                              title="刪掉這張"
+                            >
+                              刪除
+                            </button>
+                          </div>
+                        </div>
+                      ))}
 
-                  {job.caption && (
-                    <p className="mb-3 whitespace-pre-wrap break-words text-sm text-gray-800">
-                      {job.caption}
-                    </p>
-                  )}
+                      {/* QR Code（固定最後一張） */}
+                      {qr && (
+                        <div className="w-32 rounded border border-amber-300 bg-amber-50 p-1.5">
+                          <a
+                            href={qr}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="relative block"
+                            title={`QR Code：${qr}`}
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={qr}
+                              alt="賣場 QR Code"
+                              className="h-28 w-full rounded object-cover"
+                              onError={(ev) => {
+                                (ev.target as HTMLImageElement).style.visibility =
+                                  'hidden';
+                              }}
+                            />
+                            <span className="absolute bottom-1 right-1 rounded bg-amber-500 px-1.5 text-[10px] font-medium text-white">
+                              QR
+                            </span>
+                          </a>
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            <button
+                              onClick={() => pickFile(job, { kind: 'qr' })}
+                              disabled={uploading}
+                              className="rounded bg-blue-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                            >
+                              替換
+                            </button>
+                            <button
+                              onClick={() => setEdit(job.id, { qr: null })}
+                              className="rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-red-700"
+                            >
+                              刪除
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {uploading && (
+                      <p className="mt-2 text-xs text-blue-700">上傳中…</p>
+                    )}
+                  </div>
 
                   {job.last_error && (
                     <p className="mb-3 rounded bg-amber-50 px-3 py-2 text-xs text-amber-800">
@@ -360,22 +718,45 @@ export default function SocialDraftsPage() {
                     </p>
                   )}
 
+                  {/* 隱藏的檔案輸入（每張草稿一個） */}
+                  <input
+                    ref={(el) => {
+                      fileInputs.current[job.id] = el;
+                    }}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    className="hidden"
+                    onChange={(ev) => onFileChosen(job, ev)}
+                  />
+
                   <div className="flex flex-wrap items-end gap-3 border-t border-gray-100 pt-4">
                     <label className="flex flex-col text-xs text-gray-600">
                       排定發布時間
                       <input
                         type="datetime-local"
                         value={schedules[job.id] ?? ''}
-                        onChange={(e) =>
-                          setSchedules((s) => ({ ...s, [job.id]: e.target.value }))
+                        onChange={(ev) =>
+                          setSchedules((s) => ({ ...s, [job.id]: ev.target.value }))
                         }
                         className="mt-1 rounded border border-gray-300 px-2 py-1.5 text-sm text-gray-900"
                       />
                     </label>
 
                     <button
+                      onClick={() => saveEdit(job)}
+                      disabled={busy || uploading || !dirty}
+                      className={
+                        dirty
+                          ? 'rounded-md bg-orange-600 px-4 py-2 text-sm font-medium text-white hover:bg-orange-700 disabled:opacity-50'
+                          : 'rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-400 disabled:opacity-50'
+                      }
+                    >
+                      {busy ? '儲存中…' : '儲存修改'}
+                    </button>
+
+                    <button
                       onClick={() => approve(job)}
-                      disabled={busy}
+                      disabled={busy || over}
                       className="rounded-md bg-green-600 px-4 py-2 text-sm font-medium text-white hover:bg-green-700 disabled:opacity-50"
                     >
                       {busy ? '處理中…' : '核准'}

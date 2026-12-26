@@ -48,6 +48,7 @@ import {
   markFailed,
   markPublished,
   setNeedsReview,
+  stripDraftMarker,
   type PublishJob,
   type SocialPlatform,
 } from '@/lib/social/queue';
@@ -57,6 +58,10 @@ import { publishThreadsPost } from '@/lib/social/publish-threads';
 // ⭐ 2026-12-26：多圖輪播發布（CAROUSEL）
 import { publishThreadsCarousel } from '@/lib/social/publish-threads-carousel';
 import { checkForPlatform, probeVideo } from '@/lib/social/video-spec';
+
+// ⚠️ 排程冪等 marker（[TH]）的剝除邏輯在 queue.ts（單一事實來源）。
+//    這裡只做 re-export，方便既有呼叫端維持原來的 import 路徑。
+export { stripDraftMarker };
 
 // ─────────────────────────────────────────────────────────────
 // 型別
@@ -229,7 +234,7 @@ async function callPublisher(
       pageToken: token,
       filePath: job.media_path,
       fileUrl: job.media_url,
-      caption: job.caption ?? '',
+      caption: stripDraftMarker(job.caption),
     });
     return r;
   }
@@ -239,7 +244,7 @@ async function callPublisher(
       igUserId: accountId,
       token,
       videoUrl: job.media_url as string,
-      caption: job.caption ?? '',
+      caption: stripDraftMarker(job.caption),
     });
     return r;
   }
@@ -249,7 +254,9 @@ async function callPublisher(
   // ⚠️ 2026-12-25 修正：原本硬寫死 'VIDEO'，導致純文字貼文(Threads 的主要型態)
   //    完全發不出去 —— 因為 TEXT 不需要 media_url，會在前面的媒體檢查被擋下。
   //    判斷順序：有 video_url → VIDEO；有 image_url → IMAGE；否則 → TEXT。
-  const caption = job.caption ?? '';
+  //
+  // ⭐ 2026-12-26：剝掉排程 marker（[TH]）——它是內部標記，不是貼文內容。
+  const caption = stripDraftMarker(job.caption);
   const hasVideo = !!job.media_url && /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_url);
   const hasImage = !!job.media_url && /\.(jpe?g|png|webp|gif)(\?|$)/i.test(job.media_url);
 

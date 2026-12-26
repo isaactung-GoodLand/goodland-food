@@ -378,6 +378,119 @@ export async function reject(id: number, reason?: string): Promise<PublishJob> {
   return normalizeJob(rows[0]);
 }
 
+/**
+ * ⭐ 2026-12-26：審核台「編輯後再核准」用的草稿更新。
+ *
+ * 只允許改**尚未核准**的草稿（status 為 draft / rejected）。
+ * approved / publishing / published 一律拒絕 ——
+ * 已核准的內容可能已被 dispatcher 取走，此時改內容會造成「實際發出去的」與
+ * 「核准時看到的」不一致，等於繞過人工覆核。
+ */
+export interface UpdateDraftInput {
+  /** 新的貼文文字。給 null 代表不改。 */
+  caption?: string | null;
+  /** 新的配圖清單（順序 = 輪播順序）。給 null 代表不改。 */
+  media_urls?: string[] | null;
+  /** 新的賣場 QR Code 圖。給 null 代表不改。 */
+  qr_code_url?: string | null;
+  /** 新的單圖 media_url（相容舊欄位）。給 null 代表不改。 */
+  media_url?: string | null;
+}
+
+/**
+ * 排程冪等 marker（內部標記，不是貼文內容）。
+ *
+ * scripts/threads-daily-schedule.ts 靠 `caption.startsWith('[TH]')`
+ * 判斷「今天的草稿已經建過了」→ 編輯時**不能**把它弄掉，
+ * 否則排程隔天會重複建立草稿。
+ *
+ * ⚠️ 但它也**絕不能**出現在對外的貼文文字中 → dispatcher 層會剝掉它。
+ */
+const DRAFT_MARKER = '[TH]';
+
+/** 剝掉排程 marker，只留真正的貼文文字。 */
+export function stripDraftMarker(caption: string | null | undefined): string {
+  const src = caption ?? '';
+  if (src.startsWith(DRAFT_MARKER)) {
+    return src.slice(DRAFT_MARKER.length).replace(/^\s+/, '');
+  }
+  return src;
+}
+
+/**
+ * 更新草稿內容。
+ *
+ * ⚠️ 與 approve() 相同的安全語質：只接受 draft / rejected。
+ *    已 approved 的草稿**不能**再改 —— 那可能已經被送出去了。
+ *
+ * ⭐ marker 規則在**這一層**處理（不是靠呼叫端記得）：
+ *    傳進來的 caption 一律視為「乾淨貼文文字」，
+ *    原本有 marker 就補回去、原本沒有就不加。
+ *    → 前端傳整份 caption 或乾淨文字都不會重複疊加 marker。
+ */
+export async function updateDraft(
+  id: number,
+  input: UpdateDraftInput
+): Promise<PublishJob> {
+  await ensurePublishTable();
+
+  const sets: string[] = [];
+  const params: unknown[] = [id];
+  let next = 2;
+
+  const push = (col: string, value: unknown) => {
+    sets.push(`${col} = $${next}`);
+    params.push(value);
+    next += 1;
+  };
+
+  if (input.caption !== undefined && input.caption !== null) {
+    // 先取現況，判斷原本有沒有 marker
+    const current = await getJob(id);
+    if (!current) throw new Error(`job ${id} 不存在`);
+    const hadMarker = (current.caption ?? '').startsWith(DRAFT_MARKER);
+    const clean = stripDraftMarker(input.caption);
+    push(
+      'caption',
+      hadMarker ? `${DRAFT_MARKER} ${clean}` : clean
+    );
+  }
+
+  if (input.media_urls !== undefined && input.media_urls !== null) {
+    push('media_urls', JSON.stringify(input.media_urls));
+  }
+  if (input.qr_code_url !== undefined && input.qr_code_url !== null) {
+    push('qr_code_url', input.qr_code_url);
+  }
+  if (input.media_url !== undefined && input.media_url !== null) {
+    push('media_url', input.media_url);
+  }
+
+  if (sets.length === 0) {
+    // 沒有要改的欄位 → 原樣回傳（不做多餘寫入）
+    const job = await getJob(id);
+    if (!job) throw new Error(`job ${id} 不存在`);
+    return job;
+  }
+
+  sets.push('updated_at = NOW()');
+
+  const { rows } = await pool.query(
+    `UPDATE social_publish_jobs
+        SET ${sets.join(', ')}
+      WHERE id = $1 AND status IN ('draft', 'rejected')
+      RETURNING ${JOB_COLUMNS}`,
+    params
+  );
+
+  if (rows.length === 0) {
+    throw new Error(
+      `無法編輯:job ${id} 不存在或狀態不可編輯（只有 draft / rejected 可以改）`
+    );
+  }
+  return normalizeJob(rows[0]);
+}
+
 /** 列出佇列(可依狀態過濾)。 */
 export async function listJobs(
   status?: PublishStatus,
