@@ -59,6 +59,11 @@ import { publishInstagramReel } from '@/lib/social/publish-instagram';
 // ⭐ 2026-12-26：Instagram 圖文貼文（單張圖片 / 輪播）
 import { publishInstagramFeed } from '@/lib/social/publish-instagram-feed';
 import { publishThreadsPost } from '@/lib/social/publish-threads';
+// ⭐ 2026-12-26：發布後驗證（「貼文傳送之後必須檢查送的東西是不是都有在」）
+import {
+  expectedMediaForJob,
+  verifyPublishedPost,
+} from '@/lib/social/verify-published-post';
 // ⭐ 2026-12-26：多圖輪播發布（CAROUSEL）
 import { publishThreadsCarousel } from '@/lib/social/publish-threads-carousel';
 import { checkForPlatform, probeVideo } from '@/lib/social/video-spec';
@@ -342,30 +347,21 @@ async function callPublisher(
   //    完全發不出去 —— 因為 TEXT 不需要 media_url，會在前面的媒體檢查被擋下。
   //    判斷順序：有 video_url → VIDEO；有 image_url → IMAGE；否則 → TEXT。
   //
+  // ⭐ 2026-12-26 修正：媒體型別**不能靠副檔名**判斷。
+  //
+  //    實測事故（#3031，2026-12-26）：
+  //      media_urls = ['/api/social/media/10', '/api/social/media/9', '/threads/qr_shopee.png']
+  //      → `/\.(jpe?g|png|webp|gif)(\?|$)/` 對前兩筆**不成立**（沒有副檔名！）
+  //      → allImages=false → 不走輪播；hasImage=false → 不走 IMAGE
+  //      → 掉到 TEXT 分支 → **3 張圖全部消失，貼文變成純文字**
+  //
+  //    → 改成用「media_urls 有幾張」判斷（單一事實來源），不看副檔名。
+  //      影片的判定才需要副檔名（媒體 route 只出圖片，所以 media_urls 一定是圖）。
+  //
   // ⭐ 2026-12-26：剝掉排程 marker（[TH]）——它是內部標記，不是貼文內容。
   const caption = stripDraftMarker(job.caption);
-  const hasVideo = !!job.media_url && /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_url);
-  const hasImage = !!job.media_url && /\.(jpe?g|png|webp|gif)(\?|$)/i.test(job.media_url);
 
-  // ⭐ 2026-12-26：多圖輪播（CAROUSEL）
-  //
-  // 官方規格：每張圖建一個子容器（is_carousel_item=true），
-  //          再建一個 media_type=CAROUSEL 的容器把 children 串起來。
-  // 限制：2–20 張，輪播算 1 則貼文。
-  //
-  // ⚠️ 只有「圖片」能進輪播（影片+圖片混合官方也支援，但本專案先只做圖片）。
   const mediaUrls = Array.isArray(job.media_urls) ? job.media_urls.filter(Boolean) : [];
-  if (mediaUrls.length >= 2) {
-    const allImages = mediaUrls.every((u) => /\.(jpe?g|png|webp|gif)(\?|$)/i.test(u));
-    if (allImages) {
-      return await publishThreadsCarousel({
-        threadsUserId: accountId,
-        token,
-        imageUrls: mediaUrls,
-        text: caption,
-      });
-    }
-  }
 
   // ── 串文：要回覆哪一則 ──
   //
@@ -380,26 +376,50 @@ async function callPublisher(
     }
   }
 
+  // 影片判定：media_path / media_url 的副檔名（media_urls 只放圖片）
+  const videoSource = job.media_path ?? job.media_url ?? '';
+  const hasVideo = !!videoSource && /\.(mp4|mov|m4v|webm)(\?|$)/i.test(videoSource);
+
+  // ⭐ 多圖輪播（CAROUSEL）：media_urls 有 2 張以上
+  //
+  //    官方規格：每張圖建一個子容器（is_carousel_item=true），
+  //          再建一個 media_type=CAROUSEL 的容器把 children 串起來。
+  //    限制：2–20 張，輪播算 1 則貼文。
+  //
+  // ⚠️ 不再檢查副檔名 —— 素材 URL 沒有副檔名也是合法的圖片。
+  if (mediaUrls.length >= 2) {
+    return await publishThreadsCarousel({
+      threadsUserId: accountId,
+      token,
+      imageUrls: mediaUrls,
+      text: caption,
+    });
+  }
+
   if (hasVideo) {
     return await publishThreadsPost({
       threadsUserId: accountId,
       token,
-      videoUrl: job.media_url,
+      videoUrl: job.media_path ?? job.media_url ?? undefined,
       mediaType: 'VIDEO',
       text: caption,
       replyToId,
     });
   }
-  if (hasImage) {
+
+  // 圖文：media_urls 優先（單一事實來源），退回 media_url
+  const imageUrl = mediaUrls[0] ?? job.media_url ?? undefined;
+  if (imageUrl) {
     return await publishThreadsPost({
       threadsUserId: accountId,
       token,
-      imageUrl: job.media_url,
+      imageUrl,
       mediaType: 'IMAGE',
       text: caption,
       replyToId,
     });
   }
+
   // 純文字貼文
   return await publishThreadsPost({
     threadsUserId: accountId,
@@ -610,6 +630,55 @@ export async function dispatchPublishes(
       const outcome = await callPublisher(job, accountId as string, token);
 
       if (outcome.ok) {
+        // ── ⭐ 2026-12-26：發布後驗證（Isaac 指示）──
+        //
+        // 「貼文傳送之後必須檢查送的東西是不是都有在」
+        //
+        // 為什麼需要：#3031 帶 3 張圖，實際發出去的 media_type 卻是 TEXT_POST
+        // → 圖片全部消失，但 API 回 200、dispatcher 回 ok。
+        //   「發布成功」不等於「東西有送到」。
+        //
+        // → 驗證不過 → 轉 needs_review（不可重試），
+        //   並把原因寫進 last_error → Isaac 在審核台看得到。
+        if (job.platform === 'threads' && outcome.contentId) {
+          const expected = expectedMediaForJob(job);
+          const check = await verifyPublishedPost({
+            threadsUserId: accountId as string,
+            token,
+            contentId: outcome.contentId,
+            expectedMediaCount: expected.count,
+            expectedMediaType: expected.type,
+            expectedTextPrefix: stripDraftMarker(job.caption ?? ''),
+          });
+
+          if (!check.ok) {
+            const detail = `發布後驗證失敗：${check.problems.join('；')}（預期 ${expected.type} ${expected.count} 張，實際 ${check.actualMediaType ?? '?'} ${check.actualMediaCount} 張）`;
+            await setNeedsReview(job.id, detail);
+            summary.needsReview += 1;
+            summary.results.push({
+              id: job.id,
+              platform: job.platform,
+              ok: false,
+              contentId: outcome.contentId,
+              error: detail,
+            });
+            continue;
+          }
+
+          // 驗證通過 → 用驗證回來的 permalink（比 API 剛回傳的更可靠）
+          const permalink = check.permalink ?? outcome.permalink;
+          await markPublished(job.id, outcome.contentId, permalink);
+          summary.published += 1;
+          summary.results.push({
+            id: job.id,
+            platform: job.platform,
+            ok: true,
+            contentId: outcome.contentId,
+            error: null,
+          });
+          continue;
+        }
+
         await markPublished(job.id, outcome.contentId, outcome.permalink);
         summary.published += 1;
         summary.results.push({
