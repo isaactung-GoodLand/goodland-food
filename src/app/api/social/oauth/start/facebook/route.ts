@@ -95,17 +95,29 @@ pages_show_list / public_profile 這三個必給的）。
 </div>
 
 <div class="box">
-<label>方式 A（推薦）· 你從後台複製的 Login URL</label>
+<label>方式 A（推薦）· 新增 use case「Manage everything on your Page」</label>
 <ol>
-  <li>開 <a href="https://developers.facebook.com/apps/1878093520178299/settings/" target="_blank">App Settings</a> → 確認 App 類型是 <strong>Business</strong>、模式是 <strong>Development</strong></li>
-  <li>開 <a href="https://developers.facebook.com/apps/1878093520178299/permissions_review/" target="_blank">App Review</a>（左側選單 App Review → Edit）→ 權限清單裡勾 <code style="display:inline;padding:2px 6px">pages_manage_posts</code>（連同 <code style="display:inline;padding:2px 6px">pages_manage_metadata</code>、<code style="display:inline;padding:2px 6px">pages_manage_read_engagement</code>、<code style="display:inline;padding:2px 6px">pages_manage_engagement</code>、<code style="display:inline;padding:2px 6px">pages_read_engagement</code>）</li>
-  <li>確認 use case：<a href="https://developers.facebook.com/apps/1878093520178299/use_cases/" target="_blank">Use cases</a> → <strong>Manage everything on your Page</strong>（管理粉專的所有內容）→ Customize → permissions 有 <code style="display:inline;padding:2px 6px">business_management</code>、<code style="display:inline;padding:2px 6px">pages_show_list</code>、<code style="display:inline;padding:2px 6px">public_profile</code></li>
-  <li><strong>Facebook Login for Business</strong> → Settings → Redirect URI 填 <code style="display:inline;padding:2px 6px">${REDIRECT}</code> → Check URI → Save</li>
-  <li>若已有 configuration，直接用它的 <strong>Login URL</strong>；沒有就 Create new configuration → 複製 Login URL</li>
+  <li><strong>使用案例</strong> 頁 → 右上 <strong>新增使用案例</strong>（Add Use Case）</li>
+  <li>選 <strong>Manage everything on your Page</strong>（管理粉專的所有內容）
+      <br><small>官方明說：Threads API 與這個相容，不相容的會灰掉。你有 Threads API → 應該能選。</small></li>
+  <li>點 <strong>Customize</strong> → 權限頁按 <strong>Add</strong> 加上：
+      <code style="display:inline;padding:2px 6px">pages_manage_posts</code>（發文必要）、
+      <code style="display:inline;padding:2px 6px">pages_manage_metadata</code>、
+      <code style="display:inline;padding:2px 6px">pages_manage_read_engagement</code>、
+      <code style="display:inline;padding:2px 6px">pages_read_engagement</code></li>
+  <li>左側 <strong>商家專用 Facebook 登入</strong> → <strong>快進入門</strong>（Quickstart）
+      <br><small>⚠️ <strong>組態不在「設定」頁！</strong> 官方：點 Settings 或 Quickstart 後，按頁面<strong>最上方</strong>的「Get started with Facebook Login for Business」按鈕 → 才會出現 <strong>Create configuration</strong>。</small></li>
+  <li>按該按鈕 → <strong>建立其他組態 / Create configuration</strong>：
+      <ul>
+        <li>名稱隨意（例如 goodland-page）</li>
+        <li>access token type → <strong>User access token</strong>（你要的是自己的粉專）</li>
+        <li>assets → 勾 <strong>Facebook Pages</strong></li>
+        <li>permissions → 勾 <code style="display:inline;padding:2px 6px">pages_manage_posts</code></li>
+      </ul></li>
+  <li>取得新的 <strong>Configuration ID</strong> 與 <strong>登入網址</strong> → 授權後把網址貼給我</li>
 </ol>
 <div class="pick">
-  <a class="btn ghost" href="https://developers.facebook.com/apps/1878093520178299/permissions_review/" target="_blank">開 App Review 權限頁 ↗</a>
-  <a class="btn ghost" href="https://developers.facebook.com/apps/1878093520178299/use_cases/" target="_blank">開 Use cases ↗</a>
+  <a class="btn ghost" href="https://developers.facebook.com/apps/1878093520178299/use_cases/" target="_blank">開使用案例頁 ↗</a>
 </div>
 </div>
 
@@ -118,17 +130,20 @@ pages_show_list / public_profile 這三個必給的）。
 
 <div class="box">
 <label>後台英文對照表 · 照這個找就不會卡</label>
-<code>左側導覽列           → Use Cases
-頁面內新增按鈕        → Add Use Case
-use case 設定        → Customize
-權限頁（完整清單）    → Review &gt; App Review → Edit
-權限清單內每項        → 勾選框 + 垃圾桶圖示（移除用）
+<code>左側導覽列（商家專用 Facebook 登入）→ Facebook Login for Business
+  ├ 設定         → Settings
+  ├ 快進入門     → Quickstart      ← 組態在這裡
+  ├ 設定         → Settings
+  └ 範本         → Templates
 
 要找的 use case（英文）→ Manage everything on your Page
+要按的按鈕（英文）    → Get started with Facebook Login for Business
+建立組態（英文）      → + Create configuration
+權限頁（完整清單）    → Review &gt; App Review → Edit
+
 要勾的權限          → pages_manage_posts
                     → pages_manage_metadata
                     → pages_manage_read_engagement
-                    → pages_manage_engagement
                     → pages_read_engagement</code>
 <small>「Manage everything on your Page」的 Customize 頁只會顯示 business_management / pages_show_list / public_profile 這三個必給的 —— 看不到 pages_manage_posts 是正常的，完整清單在 App Review → Edit 那頁。</small>
 </div>
