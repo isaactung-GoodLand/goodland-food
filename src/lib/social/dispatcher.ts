@@ -81,6 +81,11 @@ import {
   PLATFORM_TARGET_SPEC,
   resolveTargetAccount,
 } from '@/lib/social/target-account';
+// ⭐ 2026-12-26：DB 憑證（OAuth callback 寫入 → dispatcher 讀取）
+import {
+  getSocialCredential,
+  isCredentialValid,
+} from '@/lib/social/credential-db';
 
 // ⚠️ 排程冪等 marker（[TH]）的剝除邏輯在 queue.ts（單一事實來源）。
 //    這裡只做 re-export，方便既有呼叫端維持原來的 import 路徑。
@@ -201,6 +206,44 @@ export function resolveToken(
     if (typeof v === 'string' && v.trim() !== '') return v.trim();
   }
   return null;
+}
+
+/**
+ * ⭐ 2026-12-26：解析 token 的完整版（DB 優先）。
+ *
+ * 判定順序
+ *   1. 注入的 token（測試用，最高優先）
+ *   2. DB 的 social_credentials（OAuth callback 寫進去的 ← 正常情況走這條）
+ *   3. 環境變數 fallback 鏈（舊設定仍能跑）
+ *
+ * 為什麼 DB 優先於環境變數？
+ *   Meta token 會過期、也會被重新授權換掉。
+ *   DB 裡的是「最近一次授權」的結果 → 一定是當下最對的那個。
+ *   環境變數是快照 → 可能過期。
+ *
+ * ⚠️ DB 讀不到時（例如本機沒 DATABASE_URL）→ 靜默 fallback 到環境變數，
+ *    不讓整個 dispatcher 掛掉。
+ */
+export async function resolveTokenAsync(
+  platform: SocialPlatform,
+  injected?: Partial<Record<SocialPlatform, string>>,
+  accountId?: string | null
+): Promise<string | null> {
+  const provided = injected?.[platform];
+  if (typeof provided === 'string' && provided.trim() !== '') {
+    return provided.trim();
+  }
+
+  try {
+    const cred = await getSocialCredential(platform, 'publish', accountId ?? null);
+    if (cred && isCredentialValid(cred)) {
+      return cred.accessToken.trim();
+    }
+  } catch {
+    // DB 讀不到 → 往下走環境變數
+  }
+
+  return resolveToken(platform, injected);
 }
 
 /**
@@ -500,28 +543,15 @@ export async function dispatchPublishes(
     summary.claimed += 1;
 
     try {
-      // ── 1. token ──
-      const token = resolveToken(job.platform, opts?.tokens);
-      if (!token) {
-        const detail = `缺少 token（${job.platform}）`;
-        await setNeedsReview(job.id, detail);
-        summary.needsReview += 1;
-        summary.results.push({
-          id: job.id,
-          platform: job.platform,
-          ok: false,
-          contentId: null,
-          error: detail,
-        });
-        continue;
-      }
-
-      // ── 2. 目標帳號 id ──
+      // ── 1. 目標帳號 id ──
       //
       // ⭐ 2026-12-26：改用 target-account.ts 的單一事實來源。
       //    規則不變（job 欄位優先 → 環境變數 fallback），但：
       //    1. 判定邏輯只有一份 → 不會兩邊不一致
       //    2. 失敗訊息會說明「缺什麼、從哪來」→ 看 last_error 就知道原因
+      //
+      //    ⚠️ 順序：**先算 target 再算 token** —— 因為 DB 憑證是按
+      //    (platform, account_id) 存的，需要知道目標帳號才查得到對應的 token。
       const target = resolveTargetAccount(
         job.platform,
         job.target_account_id
@@ -538,6 +568,29 @@ export async function dispatchPublishes(
           ok: false,
           contentId: null,
           error: target.reason,
+        });
+        continue;
+      }
+
+      // ── 2. token ──
+      //
+      // ⭐ 2026-12-26：改成 async 版本 → DB 憑證優先，環境變數 fallback。
+      //    DB 裡的是「最近一次授權」的結果（OAuth callback 寫入）。
+      const token = await resolveTokenAsync(
+        job.platform,
+        opts?.tokens,
+        accountId
+      );
+      if (!token) {
+        const detail = `缺少 token（${job.platform}）—— DB 憑證沒有、環境變數也沒設定`;
+        await setNeedsReview(job.id, detail);
+        summary.needsReview += 1;
+        summary.results.push({
+          id: job.id,
+          platform: job.platform,
+          ok: false,
+          contentId: null,
+          error: detail,
         });
         continue;
       }

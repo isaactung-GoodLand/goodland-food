@@ -40,13 +40,29 @@ const REDIRECT =
   process.env.FB_REDIRECT_URI ??
   'https://goodland-food.vercel.app/api/social/oauth/callback';
 
+/**
+ * 粉專專用的 configuration ID（2026-12-26 建立）
+ * → assets: Facebook Pages、permissions: pages_manage_posts
+ */
+const CONFIG_ID =
+  process.env.META_FB_CONFIG_ID ?? process.env.FB_CONFIG_ID ?? '1829955018303035';
+
 export async function GET() {
-  const plainOauthUrl =
-    'https://www.facebook.com/v27.0/dialog/oauth' +
+  /**
+   * ⚠️ 路徑是 https://www.facebook.com/dialog/oauth（**不能帶 v27.0 版本前綴**）。
+   *    Meta 的登入對話框不接受 graph 版本前綴，帶了會 400。
+   */
+  /** 走 configuration 的正式登入對話框（FB 粉專用） */
+  const configOauthUrl =
+    'https://www.facebook.com/dialog/oauth' +
     `?client_id=${encodeURIComponent(APP_ID)}` +
+    `&config_id=${encodeURIComponent(CONFIG_ID)}` +
+    '&display=popup' +
+    '&override_default_response_type=true' +
     `&redirect_uri=${encodeURIComponent(REDIRECT)}` +
-    `&scope=${encodeURIComponent(SCOPES.join(','))}` +
-    '&response_type=code';
+    '&response_type=code' +
+    '&state=%3CSTATE%3E' +
+    '&prompt=login';
 
   const html = `<!doctype html>
 <html lang="zh-Hant"><head><meta charset="utf-8">
@@ -122,10 +138,18 @@ pages_show_list / public_profile 這三個必給的）。
 </div>
 
 <div class="box">
-<label>方式 B · 直接授權（App 若已開好 pages_* use case）</label>
-<a class="btn" href="${plainOauthUrl}">開始授權 →</a>
+<label>方式 B · 直接開始授權（組態 ${CONFIG_ID} · 已含 Facebook Pages + pages_manage_posts）</label>
+<a class="btn" href="${configOauthUrl}">開始授權 →</a>
 <p class="meta">請用<strong>持有「甘田食品科技 Good Land Food &amp; Tech.」粉專的那個 Facebook 帳號</strong>登入，
-並在頁面勾選要管理的粉專。</p>
+並在頁面勾選要管理的粉專。<br>
+授權成功後瀏覽器會跳到 <code style="display:inline;padding:2px 6px">${REDIRECT}</code>，
+那個頁面會<strong>自動完成</strong>：換 token → 驗權限 → 寫進甘田的資料庫。
+<strong>不用再把網址或 code 貼給秘書</strong>。</p>
+</div>
+
+<div class="box">
+<label>方式 C · 手動貼上後台的登入網址</label>
+<p class="meta">如果你在後台看到「登入網址」，直接貼整串上來也可以（我會自動帶上 config_id）。</p>
 </div>
 
 <div class="box">
@@ -148,9 +172,14 @@ pages_show_list / public_profile 這三個必給的）。
 </div>
 
 <div class="box">
-<label>兩種方式都一樣 · 把跳回來的網址整串貼給秘書</label>
-<code>${REDIRECT}?code=AQBxxxxxxx#_</code>
-<p class="meta">code 只能用一次、有效期 1 小時。整串複製（含 <code style="display:inline;padding:2px 6px">?code=</code> 後面全部）貼給 @iHermes_Secretary_bot。</p>
+<label>授權後會發生什麼（不用再貼任何東西給秘書）</label>
+<ol>
+  <li>你按上面「開始授權」</li>
+  <li>Meta 跳回 <code style="display:inline;padding:2px 6px">${REDIRECT}</code></li>
+  <li>那支頁面自動：換 token → 驗 scope → 取粉專 id → <strong>寫進甘田的資料庫</strong></li>
+  <li>頁面顯示「✅ 已生效」，之後排程就會直接用這個權限發文</li>
+</ol>
+<small>⚠️ 如果跳回頁面顯示「Token 交換失敗」，把那頁截圖給秘書就行。</small>
 </div>
 
 <div class="box">

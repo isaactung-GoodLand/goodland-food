@@ -51,8 +51,25 @@ export async function exchangeOAuthCode(code: string): Promise<
       token: string;
       pageId: string | null;
       pageToken: string | null;
+      /** 粉專名稱（顯示用） */
+      pageName: string | null;
+      /** 可管理的所有粉專 */
+      managedPages: Array<{
+        id: string;
+        name: string | null;
+        accessToken: string | null;
+        tasks: string[];
+      }>;
+      /** token 的 scope 清單（稽核用） */
+      scopes: string[] | null;
+      /** 到期時間（Unix 秒）；null = 永不過期 */
+      expiresAt: number | null;
       threadsId: string | null;
       threadsToken: string | null;
+      /** Instagram 專業帳號數字 ID */
+      igId: string | null;
+      /** Instagram username */
+      igName: string | null;
     }
   | { ok: false; error: string }
 > {
@@ -105,7 +122,13 @@ export async function exchangeOAuthCode(code: string): Promise<
   const threadsClientSecret =
     process.env.THREADS_APP_SECRET ?? clientSecret;
 
-  const attempts: Array<{ base: string; id: string; secret: string }> = [];
+  const attempts: Array<{
+    base: string;
+    id: string;
+    secret: string;
+    /** 只有 Facebook Login for Business 的 code 需要帶 config_id */
+    configId?: string;
+  }> = [];
   if (threadsClientId && threadsClientSecret) {
     attempts.push({
       base: `${THREADS_BASE}/oauth/access_token`,
@@ -118,6 +141,7 @@ export async function exchangeOAuthCode(code: string): Promise<
       base: `${GRAPH_BASE}/oauth/access_token`,
       id: clientId,
       secret: clientSecret,
+      configId: process.env.META_FB_CONFIG_ID ?? process.env.FB_CONFIG_ID ?? undefined,
     });
   }
 
@@ -145,6 +169,12 @@ export async function exchangeOAuthCode(code: string): Promise<
       tokenUrl.searchParams.set('client_secret', attempt.secret);
       tokenUrl.searchParams.set('redirect_uri', redirect);
       tokenUrl.searchParams.set('code', code);
+      // ⚠️ 2026-12-26：Facebook Login for Business（use case configuration）
+      //    回傳的 code 必須帶 config_id 交換，否則回「Invalid Scopes」。
+      //    實測：IG 組態 1076736232106776、FB 組態 1829955018303035 都靠它才通。
+      if (attempt.configId) {
+        tokenUrl.searchParams.set('config_id', attempt.configId);
+      }
 
       try {
         const res = await fetch(tokenUrl.toString());
@@ -178,20 +208,68 @@ export async function exchangeOAuthCode(code: string): Promise<
 
   let pageId: string | null = null;
   let pageToken: string | null = null;
+  let pageName: string | null = null;
+
+  /**
+   * ⭐ 2026-12-26：把「可管理的所有粉專」都記下來。
+   *   只存第一個會讓 Isaac 有多個粉專時存錯 → 發到別的粉專去。
+   *   → 現在全部回傳，callback 可以全部寫進 DB。
+   */
+  const managedPages: Array<{
+    id: string;
+    name: string | null;
+    accessToken: string | null;
+    tasks: string[];
+  }> = [];
 
   try {
     const res = await fetch(accountsUrl.toString());
     const data = await res.json();
     if (res.ok && Array.isArray(data.data)) {
+      for (const p of data.data) {
+        managedPages.push({
+          id: String(p.id),
+          name: p.name ?? null,
+          accessToken: p.access_token ?? null,
+          tasks: Array.isArray(p.tasks) ? p.tasks : [],
+        });
+      }
       // 找第一個包含 CREATE_CONTENT 權限的頁面
       const page = data.data.find((p: any) => Array.isArray(p.tasks) && p.tasks.includes('CREATE_CONTENT'));
       if (page) {
-        pageId = page.id;
-        pageToken = page.access_token;
+        pageId = String(page.id);
+        pageToken = page.access_token ?? null;
+        pageName = page.name ?? null;
       }
     }
   } catch {
     // 忽略錯誤，視為沒有可用粉專
+  }
+
+  /**
+   * 2.5 取 token 的 scope 清單（稽核用）
+   *
+   * ⚠️ debug_token 需要 App token（app_id|app_secret）當 access_token。
+   *    拿不到不影響後續流程 → scopes 留 null。
+   */
+  let scopes: string[] | null = null;
+  let expiresAt: number | null = null;
+
+  try {
+    const dbgUrl = new URL(`${GRAPH_BASE}/debug_token`);
+    dbgUrl.searchParams.set('input_token', userToken);
+    dbgUrl.searchParams.set('access_token', `${clientId}|${clientSecret}`);
+
+    const res = await fetch(dbgUrl.toString());
+    const data = await res.json();
+    if (res.ok && data?.data) {
+      scopes = Array.isArray(data.data.scopes) ? data.data.scopes : null;
+      const exp = Number(data.data.expires_at ?? 0);
+      // ⚠️ Meta 的 long-lived token 回 expires_at = 0 → 代表永不過期
+      expiresAt = exp > 0 ? exp : null;
+    }
+  } catch {
+    // 忽略
   }
 
   // 3. 取 Threads 帳號 id
@@ -230,5 +308,52 @@ export async function exchangeOAuthCode(code: string): Promise<
     threadsToken = await exchangeThreadsToken(userToken);
   }
 
-  return { ok: true, token: userToken, pageId, pageToken, threadsId, threadsToken };
+  // ── 5. 取 Instagram 專業帳號 ──
+  //
+  // ⭐ 2026-12-26 新增。
+  // IG 發布需要「IG Professional Account 的數字 ID」（17-18 位），
+  // 不是 username（goodland.food），也不是 ig_id（短 id）。
+  //
+  // 抓法：同一支 user token 打 graph.facebook.com/v27.0/me/accounts
+  //   → 每個 Page 的 instagram_business_account 欄位
+  //   （但那個欄位在 IG-only 授權時不會出現）。
+  //
+  // → 所以改用「用 user token 打 /me?fields=instagram_business_account」，
+  //    這在「Facebook Login for Business + IG」的授權下會回。
+  let igId: string | null = null;
+  let igName: string | null = null;
+
+  try {
+    const meUrl = new URL(`${GRAPH_BASE}/me`);
+    meUrl.searchParams.set(
+      'fields',
+      'id,name,instagram_business_account'
+    );
+    meUrl.searchParams.set('access_token', userToken);
+
+    const res = await fetch(meUrl.toString());
+    const data = await res.json();
+    const iba = data?.instagram_business_account;
+    if (res.ok && iba?.id) {
+      igId = String(iba.id);
+      igName = iba.username ?? null;
+    }
+  } catch {
+    // IG 未授權 → 不影響 Page/Threads 流程
+  }
+
+  return {
+    ok: true,
+    token: userToken,
+    pageId,
+    pageToken,
+    pageName,
+    managedPages,
+    scopes,
+    expiresAt,
+    threadsId,
+    threadsToken,
+    igId,
+    igName,
+  };
 }

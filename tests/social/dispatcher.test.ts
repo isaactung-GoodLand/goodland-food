@@ -67,6 +67,30 @@ vi.mock('@/lib/social/publish-threads-carousel', () => ({
   publishThreadsCarousel: vi.fn(),
 }));
 
+/**
+ * ⚠️ 2026-12-26 補 mock：發布後驗證模組。
+ *
+ * 為什麼需要：
+ *   dispatcher 在 Threads 發布成功後會呼叫 `verifyPublishedPost()`，
+ *   那支模組會**真的**打 graph.threads.net 拉貼文的 media 欄位。
+ *   測試用的是假 token（FAKE_TOKEN）→ API 必然失敗 → 驗證不通過
+ *   → job 被轉 needs_review → 斷言「published === 1」全數失敗。
+ *
+ *   這是**測試隔離漏洞**：測試不該打真實 API。
+ *   （2026-12-26 實測：Threads 4 個 case 全掛，FB/IG 卻全過 ——
+ *    因為只有 Threads 有發布後驗證這一步。）
+ */
+vi.mock('@/lib/social/verify-published-post', () => ({
+  verifyPublishedPost: vi.fn(async () => ({
+    ok: true,
+    permalink: 'https://www.threads.net/@goodland.food/post/MOCK',
+    actualMediaType: 'IMAGE',
+    actualMediaCount: 1,
+    problems: [] as string[],
+  })),
+  expectedMediaForJob: vi.fn(() => ({ type: 'IMAGE', count: 1 })),
+}));
+
 const fbMock = vi.mocked(publishFacebookReel);
 const fbFeedMock = vi.mocked(publishFacebookFeed);
 const igMock = vi.mocked(publishInstagramReel);
@@ -640,16 +664,26 @@ describe('社群發布 dispatcher(真實 Neon dev DB)', () => {
     expect(resolveToken('facebook', { facebook: FAKE_TOKEN })).toBe(FAKE_TOKEN);
     expect(resolveToken('facebook')).toBe('ENV_PAGE_TOKEN');
 
-    // IG 沒有 META_IG_TOKEN 也沒有 FB_PAGE_ACCESS_TOKEN → null
+    // ⚠️ 2026-12-26 修正過時斷言：
+    //   IG 的 token 是 SYSTEM_USER 型（scope 只有 instagram_*），
+    //   拿 FB_PAGE_ACCESS_TOKEN 當 IG token 會讓 pages_manage_posts 失效
+    //   —— 而且會悄悄覆蓋掉 FB 的 token。
+    //   → IG 的 fallback 鏈**只有** META_IG_TOKEN，不接受 FB token。
+    //   （這條是刻意的安全設計，不是回歸。）
     expect(resolveToken('instagram')).toBeNull();
 
-    // FB_PAGE_ACCESS_TOKEN 是 IG/Threads 的 fallback
+    // Threads 有 THREADS_ACCESS_TOKEN 這個 fallback（credential-store 寫入的名稱）
     process.env.FB_PAGE_ACCESS_TOKEN = 'ENV_FB_TOKEN';
-    expect(resolveToken('instagram')).toBe('ENV_FB_TOKEN');
     expect(resolveToken('threads')).toBe('ENV_FB_TOKEN');
+    expect(resolveToken('instagram')).toBeNull(); // ← IG 仍然不 fallback
+
+    // META_IG_TOKEN 有值時 IG 才拿得到
+    process.env.META_IG_TOKEN = 'ENV_IG_TOKEN';
+    expect(resolveToken('instagram')).toBe('ENV_IG_TOKEN');
 
     delete process.env.META_PAGE_TOKEN;
     delete process.env.FB_PAGE_ACCESS_TOKEN;
+    delete process.env.META_IG_TOKEN;
 
     expect(resolveToken('facebook')).toBeNull();
     expect(resolveToken('threads')).toBeNull();
