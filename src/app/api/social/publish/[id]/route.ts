@@ -17,7 +17,13 @@
  */
 
 import { NextRequest } from 'next/server';
-import { buildMediaUrls, getJob, stripDraftMarker, updateDraft } from '@/lib/social/queue';
+import {
+  buildMediaUrls,
+  getJob,
+  isVideoUrl,
+  stripDraftMarker,
+  updateDraft,
+} from '@/lib/social/queue';
 import { isAdminAuthorized } from '@/lib/social/publish-auth';
 import { THREADS_TEXT_LIMIT } from '@/lib/social/publish-threads';
 
@@ -38,17 +44,6 @@ function isPublicHttpsUrl(u: string): boolean {
   } catch {
     return false;
   }
-}
-
-/**
- * 這個網址是不是影片。
- *
- * ⚠️ Isaac 的要求：「如果是影片就不要用」→ 影片不能當配圖。
- *    理由：Threads 輪播只吃圖片；Facebook 短影音草稿的媒體本身就是影片，
- *    把它當「配圖」會讓 `<img>` 永遠載不進（畫面留空白）。
- */
-function isVideoUrl(u: string): boolean {
-  return /\.(mp4|mov|m4v|webm)(\?|$)/i.test(u);
 }
 
 export async function PATCH(
@@ -143,8 +138,8 @@ export async function PATCH(
 
       update.media_urls = buildMediaUrls(urls, qr);
 
-      // 同步單圖欄位（相容舊邏輯 / 單圖貼文）
-      update.media_url = update.media_urls[0] ?? null;
+      // ⚠️ media_url 的同步已下沉到 queue.updateDraft()
+      //    （含「影片草稿要保留 media_url」的特殊處理）。
     }
 
     if (hasQr) {

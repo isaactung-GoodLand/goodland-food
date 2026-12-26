@@ -418,6 +418,18 @@ export function stripDraftMarker(caption: string | null | undefined): string {
 }
 
 /**
+ * 這個網址是不是影片（不是圖片）。
+ *
+ * ⚠️ Isaac 的要求：「如果是影片就不要用」→ 影片不能當配圖。
+ *    影片草稿（Facebook 短影音）的媒體本身就是影片，
+ *    把它當「配圖」會讓 `<img>` 永遠載不進（畫面留空白）。
+ */
+export function isVideoUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  return /\.(mp4|mov|m4v|webm)(\?|$)/i.test(url);
+}
+
+/**
  * 更新草稿內容。
  *
  * ⚠️ 與 approve() 相同的安全語質：只接受 draft / rejected。
@@ -444,10 +456,12 @@ export async function updateDraft(
     next += 1;
   };
 
+  // 現況（判斷 marker 與媒體型別都要用）
+  const current = await getJob(id);
+  if (!current) throw new Error(`job ${id} 不存在`);
+
   if (input.caption !== undefined && input.caption !== null) {
-    // 先取現況，判斷原本有沒有 marker
-    const current = await getJob(id);
-    if (!current) throw new Error(`job ${id} 不存在`);
+    // 原本有沒有 marker
     const hadMarker = (current.caption ?? '').startsWith(DRAFT_MARKER);
     const clean = stripDraftMarker(input.caption);
     push(
@@ -458,6 +472,19 @@ export async function updateDraft(
 
   if (input.media_urls !== undefined && input.media_urls !== null) {
     push('media_urls', JSON.stringify(input.media_urls));
+
+    // 同步單圖欄位（相容舊邏輯 / 單圖貼文）
+    //
+    // ⚠️ 影片草稿的 media_urls 本來就是空的（影片不是配圖），
+    //    這時**不能**把 media_url 清成 null → 會把影片本身刪掉。
+    const originalIsVideo =
+      !!current?.media_url && isVideoUrl(current.media_url);
+    if (!originalIsVideo) {
+      const first = input.media_urls.find(
+        (u): u is string => typeof u === 'string' && u.trim() !== ''
+      );
+      push('media_url', first ?? null);
+    }
   }
   if (input.qr_code_url !== undefined && input.qr_code_url !== null) {
     push('qr_code_url', input.qr_code_url);

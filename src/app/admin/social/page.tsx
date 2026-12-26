@@ -616,7 +616,9 @@ export default function SocialDraftsPage() {
 
                     {images.length === 0 && !qr && (
                       <p className="rounded border border-dashed border-gray-300 p-4 text-center text-xs text-gray-500">
-                        沒有配圖（純文字貼文）
+                        {job.media_url && isVideoUrl(job.media_url)
+                          ? '影片草稿（影片不當配圖，不提供換圖）'
+                          : '沒有配圖（純文字貼文）'}
                       </p>
                     )}
 

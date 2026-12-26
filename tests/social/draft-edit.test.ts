@@ -89,6 +89,15 @@ describe('updateDraft — 可編輯的草稿', () => {
     const updated = await updateDraft(job.id, {});
     expect(updated.caption).toBe('[TH] 保持原樣');
   });
+
+  it('改配圖會同步 media_url（相容舊邏輯）', async () => {
+    const job = await draft();
+    const updated = await updateDraft(job.id, {
+      media_urls: ['https://example.com/new.jpg'],
+    });
+    expect(updated.media_urls).toEqual(['https://example.com/new.jpg']);
+    expect(updated.media_url).toBe('https://example.com/new.jpg');
+  });
 });
 
 describe('updateDraft — 排程冪等 marker', () => {
