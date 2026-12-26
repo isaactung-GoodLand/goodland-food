@@ -124,6 +124,20 @@ function displayCaption(caption: string): string {
   return caption;
 }
 
+/**
+ * 這個媒體是不是影片（不是圖片）。
+ *
+ * ⚠️ 為什麼需要：Facebook 的短影音草稿配圖是 .mp4，
+ *    `<img src="....mp4">` 永遠不會成功 → onError 會把圖藏掉，
+ *    留下一個空白方塊（看起來像「圖不見了」）。
+ *
+ *    影片**不進配圖編輯**：Isaac 的要求是「如果是影片就不要用」→
+ *    影片草稿在審核台不提供換圖／排序（Threads 輪播也只吃圖片）。
+ */
+function isVideoUrl(url: string): boolean {
+  return /\.(mp4|mov|m4v|webm)(\?|$)/i.test(url);
+}
+
 /** 從實際圖片清單拆出「輪播圖」與「QR」（QR 永遠是最後一張）。 */
 function splitImages(job: DraftJob): { images: string[]; qr: string | null } {
   const all = effectiveImages(job);
@@ -584,13 +598,20 @@ export default function SocialDraftsPage() {
                       <span className="font-medium text-gray-600">
                         配圖（{images.length + (qr ? 1 : 0)} 張，依序發布）
                       </span>
-                      <button
-                        onClick={() => pickFile(job, { kind: 'carousel', index: -1 })}
-                        disabled={uploading}
-                        className="rounded border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
-                      >
-                        + 新增配圖
-                      </button>
+                      {images.some((u) => isVideoUrl(u)) ? (
+                        /* 影片草稿 → 不提供加圖（影片就是全部內容） */
+                        <span className="text-[10px] text-gray-500">
+                          影片草稿不提供換圖
+                        </span>
+                      ) : (
+                        <button
+                          onClick={() => pickFile(job, { kind: 'carousel', index: -1 })}
+                          disabled={uploading}
+                          className="rounded border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                        >
+                          + 新增配圖
+                        </button>
+                      )}
                     </div>
 
                     {images.length === 0 && !qr && (
@@ -600,69 +621,97 @@ export default function SocialDraftsPage() {
                     )}
 
                     <div className="flex flex-wrap gap-3">
-                      {images.map((u, i) => (
-                        <div
-                          key={`${u}-${i}`}
-                          className="w-32 rounded border border-gray-200 bg-white p-1.5"
-                        >
-                          <a
-                            href={u}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="group relative block"
-                            title={`第 ${i + 1} 張：${u}`}
+                      {images.map((u, i) => {
+                        /* ⚠️ 影片不做圖片編輯（Isaac：如果是影片就不要用） */
+                        const isVideo = isVideoUrl(u);
+                        return (
+                          <div
+                            key={`${u}-${i}`}
+                            className={
+                              isVideo
+                                ? 'w-40 rounded border border-gray-200 bg-gray-100 p-1.5'
+                                : 'w-32 rounded border border-gray-200 bg-white p-1.5'
+                            }
                           >
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
-                            <img
-                              src={u}
-                              alt={`第 ${i + 1} 張配圖`}
-                              className="h-28 w-full rounded object-cover"
-                              onError={(ev) => {
-                                (ev.target as HTMLImageElement).style.visibility =
-                                  'hidden';
-                              }}
-                            />
-                            <span className="absolute left-1 top-1 rounded bg-black/70 px-1.5 text-[10px] font-medium text-white">
-                              {i + 1}
-                            </span>
-                          </a>
-                          <div className="mt-1 flex flex-wrap gap-1">
-                            <button
-                              onClick={() =>
-                                pickFile(job, { kind: 'carousel', index: i })
-                              }
-                              disabled={uploading}
-                              className="rounded bg-blue-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-                              title="上傳新圖替換這張"
+                            <a
+                              href={u}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="group relative block"
+                              title={isVideo ? `影片：${u}` : `第 ${i + 1} 張：${u}`}
                             >
-                              替換
-                            </button>
-                            <button
-                              onClick={() => moveImage(job, i, -1)}
-                              disabled={i === 0}
-                              className="rounded border border-gray-300 px-1.5 py-0.5 text-[10px] text-gray-700 hover:bg-gray-50 disabled:opacity-30"
-                              title="往前移"
-                            >
-                              ←
-                            </button>
-                            <button
-                              onClick={() => moveImage(job, i, 1)}
-                              disabled={i === images.length - 1}
-                              className="rounded border border-gray-300 px-1.5 py-0.5 text-[10px] text-gray-700 hover:bg-gray-50 disabled:opacity-30"
-                              title="往後移"
-                            >
-                              →
-                            </button>
-                            <button
-                              onClick={() => removeImage(job, i)}
-                              className="rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-red-700"
-                              title="刪掉這張"
-                            >
-                              刪除
-                            </button>
+                              {isVideo ? (
+                                /* 影片不進配圖編輯 → 只顯示標記，不提供換圖／排序 */
+                                <div className="flex h-28 w-full items-center justify-center rounded bg-gray-200 text-2xl text-gray-500">
+                                  ▶
+                                </div>
+                              ) : (
+                                /* eslint-disable-next-line @next/next/no-img-element */
+                                <img
+                                  src={u}
+                                  alt={`第 ${i + 1} 張配圖`}
+                                  className="h-28 w-full rounded object-cover"
+                                  onError={(ev) => {
+                                    (ev.target as HTMLImageElement).style.visibility =
+                                      'hidden';
+                                  }}
+                                />
+                              )}
+                              {!isVideo && (
+                                <span className="absolute left-1 top-1 rounded bg-black/70 px-1.5 text-[10px] font-medium text-white">
+                                  {i + 1}
+                                </span>
+                              )}
+                              {isVideo && (
+                                <span className="absolute bottom-1 right-1 rounded bg-black/70 px-1.5 text-[10px] font-medium text-white">
+                                  影片
+                                </span>
+                              )}
+                            </a>
+                            {isVideo ? (
+                              <p className="mt-1 text-center text-[10px] text-gray-500">
+                                影片不提供換圖
+                              </p>
+                            ) : (
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                <button
+                                  onClick={() =>
+                                    pickFile(job, { kind: 'carousel', index: i })
+                                  }
+                                  disabled={uploading}
+                                  className="rounded bg-blue-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                                  title="上傳新圖替換這張"
+                                >
+                                  替換
+                                </button>
+                                <button
+                                  onClick={() => moveImage(job, i, -1)}
+                                  disabled={i === 0}
+                                  className="rounded border border-gray-300 px-1.5 py-0.5 text-[10px] text-gray-700 hover:bg-gray-50 disabled:opacity-30"
+                                  title="往前移"
+                                >
+                                  ←
+                                </button>
+                                <button
+                                  onClick={() => moveImage(job, i, 1)}
+                                  disabled={i === images.length - 1}
+                                  className="rounded border border-gray-300 px-1.5 py-0.5 text-[10px] text-gray-700 hover:bg-gray-50 disabled:opacity-30"
+                                  title="往後移"
+                                >
+                                  →
+                                </button>
+                                <button
+                                  onClick={() => removeImage(job, i)}
+                                  className="rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-red-700"
+                                  title="刪掉這張"
+                                >
+                                  刪除
+                                </button>
+                              </div>
+                            )}
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
 
                       {/* QR Code（固定最後一張） */}
                       {qr && (

@@ -40,6 +40,17 @@ function isPublicHttpsUrl(u: string): boolean {
   }
 }
 
+/**
+ * 這個網址是不是影片。
+ *
+ * ⚠️ Isaac 的要求：「如果是影片就不要用」→ 影片不能當配圖。
+ *    理由：Threads 輪播只吃圖片；Facebook 短影音草稿的媒體本身就是影片，
+ *    把它當「配圖」會讓 `<img>` 永遠載不進（畫面留空白）。
+ */
+function isVideoUrl(u: string): boolean {
+  return /\.(mp4|mov|m4v|webm)(\?|$)/i.test(u);
+}
+
 export async function PATCH(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -116,6 +127,13 @@ export async function PATCH(
             { status: 400 }
           );
         }
+        // 🔴 影片不能當配圖（Isaac：如果是影片就不要用）
+        if (isVideoUrl(u)) {
+          return Response.json(
+            { error: `配圖不能是影片（Threads 輪播只吃圖片）：${u}` },
+            { status: 400 }
+          );
+        }
       }
 
       const qr =
@@ -146,6 +164,13 @@ export async function PATCH(
       if (body.media_url && !isPublicHttpsUrl(body.media_url)) {
         return Response.json(
           { error: `配圖網址必須是公開 https URL：${body.media_url}` },
+          { status: 400 }
+        );
+      }
+      // 🔴 影片不能當配圖（Isaac：如果是影片就不要用）
+      if (body.media_url && isVideoUrl(body.media_url)) {
+        return Response.json(
+          { error: `配圖不能是影片（Threads 輪播只吃圖片）：${body.media_url}` },
           { status: 400 }
         );
       }
