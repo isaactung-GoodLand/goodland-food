@@ -882,15 +882,25 @@ export async function claimDue(
   }
 
   const { rows } = await pool.query(
+    // ⚠️ 2026-12-27：外層 UPDATE 加上自己的 status 條件（原本只有 id IN (...)）。
+    //
+    // 原本是 `UPDATE ... WHERE id IN (SELECT j.id FROM ... WHERE j.status='approved' ...)`。
+    // 那個形式只讓子查詢負責篩選 id，外層 UPDATE 沒有任何自己的條件 →
+    // 在 READ COMMITTED 下，子查詢的快照與外層 UPDATE 的實際更新之間有落差，
+    // 可能撈到已經不是 approved 的 job。
+    //
+    // 加上 `status = 'approved'` 後，外層 UPDATE 會在鎖定後重新評估條件，
+    // 拿到最新狀態才決定要不要更新 → 不會撈到 needs_review 的 job。
     `UPDATE social_publish_jobs
         SET status = 'publishing', attempts = attempts + 1, updated_at = NOW()
-      WHERE id IN (
-        SELECT j.id FROM social_publish_jobs j
-         WHERE ${conditions.join(' AND ')}
-         ORDER BY j.created_at
-         LIMIT $1
-         FOR UPDATE SKIP LOCKED
-      )
+      WHERE status = 'approved'
+        AND id IN (
+          SELECT j.id FROM social_publish_jobs j
+           WHERE ${conditions.join(' AND ')}
+           ORDER BY j.created_at
+           LIMIT $1
+           FOR UPDATE SKIP LOCKED
+        )
       RETURNING ${JOB_COLUMNS}`,
     [capped, ...params]
   );
@@ -904,12 +914,26 @@ export async function markPublished(
   permalink: string | null
 ): Promise<void> {
   await ensurePublishTable();
+  // ⚠️ 2026-12-27：加上 `status = 'publishing'` 條件（樂觀鎖）。
+  //
+  // 事故：#3969 / #3970 的 attempts 累積到 47，status 在
+  // needs_review 與 approved 之間反覆被切換 → 每 15 分鐘被撈一次。
+  //
+  // 根因是「lost update」：markPublished / setNeedsReview / markFailed
+  // 原本都只有 `WHERE id = $1`，任何晚到的更新都會覆蓋前一個結果。
+  // 兩支 dispatcher（goodland-main + secretary）跑同一個佇列時，
+  // 一個設 needs_review、另一個設 published，誰後到誰贏 →
+  // 狀態在兩個值之間來回跳 → attempts 無限累加。
+  //
+  // 修法：狀態只能從 'publishing' 轉出。
+  //   claimDue 是唯一把 status 設成 'publishing' 的地方，
+  //   所以「我手上的這筆還在 publishing」= 沒有人搶先處理完它。
   await pool.query(
     `UPDATE social_publish_jobs
         SET status = 'published', content_id = $2, permalink = $3,
             published_at = NOW(), updated_at = NOW(),
             last_error = NULL, retryable = NULL
-      WHERE id = $1`,
+      WHERE id = $1 AND status = 'publishing'`,
     [id, contentId, permalink]
   );
 }
@@ -996,7 +1020,7 @@ export async function markFailed(
                 consecutive_failures = $3,
                 last_error_fingerprint = $4,
                 updated_at = NOW()
-          WHERE id = $1`,
+          WHERE id = $1 AND status = 'publishing'`,
         [
           id,
           `同一錯誤連續失敗 ${consecutive} 次（熔斷）：${message}`,
@@ -1013,7 +1037,7 @@ export async function markFailed(
           SET consecutive_failures = $2,
               last_error_fingerprint = $3,
               updated_at = NOW()
-        WHERE id = $1`,
+        WHERE id = $1 AND status = 'publishing'`,
       [id, consecutive, fp]
     );
   } else {
@@ -1023,7 +1047,7 @@ export async function markFailed(
           SET consecutive_failures = 0,
               last_error_fingerprint = NULL,
               updated_at = NOW()
-        WHERE id = $1`,
+        WHERE id = $1 AND status = 'publishing'`,
       [id]
     );
   }
@@ -1037,7 +1061,7 @@ export async function markFailed(
             last_error = $2,
             retryable = $3,
             updated_at = NOW()
-      WHERE id = $1`,
+      WHERE id = $1 AND status = 'publishing'`,
     [id, message, retryable, maxAttempts ?? null]
   );
 }
@@ -1045,10 +1069,13 @@ export async function markFailed(
 /** 直接標為需人工處理。 */
 export async function setNeedsReview(id: number, error: string): Promise<void> {
   await ensurePublishTable();
+  // ⚠️ 2026-12-27：同 markPublished —— 狀態只能從 'publishing' 轉出。
+  // 沒有這個條件時，late-arriving 的更新會覆蓋別人已經寫好的狀態
+  // （lost update）→ status 在 approved / needs_review 之間來回跳。
   await pool.query(
     `UPDATE social_publish_jobs
         SET status = 'needs_review', last_error = $2, updated_at = NOW()
-      WHERE id = $1`,
+      WHERE id = $1 AND status = 'publishing'`,
     [id, error.slice(0, 500)]
   );
 }

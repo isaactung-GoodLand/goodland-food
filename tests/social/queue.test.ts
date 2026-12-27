@@ -134,7 +134,11 @@ describe('社群發布佇列(真實 Neon dev DB)', () => {
 
   it('4. approve 一個 draft 以外的狀態會失敗', async () => {
     const job = await draft();
-    await approve(job.id);
+    // ⚠️ 2026-12-27：必須先 claim（status='publishing'）。
+    // markPublished / setNeedsReview / markFailed 現在都要求 status='publishing'
+    // （樂觀鎖 → 防止 lost update 讓 status 在 approved / needs_review 之間來回跳，
+    //   實測讓 attempts 累積到 47，每 15 分鐘被重撈一次）。
+    await approveAndClaim(job.id);
     await markPublished(job.id, 'fb_dup', 'https://fb.com/reel/dup');
 
     // published 的 job 不該再被核准(避免重複發佈)
@@ -265,6 +269,33 @@ describe('社群發布佇列(真實 Neon dev DB)', () => {
     const after = await getJob(job.id);
     expect(after!.status).toBe('needs_review');
     expect(after!.last_error).toBe('需要人工確認');
+  });
+
+  it('12b. ⚠️ needs_review 的 job 不會被 claimDue 取到(2026-12-27 回歸測試)', async () => {
+    // 故事：#3969 / #3970 的 attempts 累積到 47，status 在 needs_review 與 approved
+    // 之間回來跳，每 15 分鐔被重擷一次。
+    // 根因：lost update（狀態更新沒有 status 條件）+ claimDue 外層 UPDATE 沒有自己的條件。
+    const job = await draft();
+    await approveAndClaim(job.id); // status = publishing
+
+    // 先認為 needs_review（伪装是「已寫理」的狀態）
+    await setNeedsReview(job.id, '人工確認中');
+    const afterReview = await getJob(job.id);
+    expect(afterReview!.status).toBe('needs_review');
+
+    // 其他 job 可能被取下去，反复取不到就完掉
+    for (let i = 0; i < 5; i++) {
+      const claimed = await claimDue(50, undefined, TAG);
+      const mine = claimed.find((c) => c.id === job.id);
+      if (mine) {
+        throw new Error(`懂權：needs_review 的 job #\${job.id} 被 claimDue 取到（status=\${mine.status}）`);
+      }
+      if (claimed.length === 0) break;
+    }
+
+    const final = await getJob(job.id);
+    expect(final!.status).toBe('needs_review');
+    expect(final!.attempts).toBe(1); // 沒被重复取件
   });
 
   it('13. listJobs 依 status 過濾', async () => {

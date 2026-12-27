@@ -408,6 +408,50 @@ export async function publishThreadsPost(input: ThreadsPublishInput): Promise<Pu
     );
   }
 
+  // ── 步驟 3.5：確認回傳的 media id 確實是「這一次」發布的 ──
+  //
+  // ⚠️ 2026-12-27 實測事故：
+  //   #3969 / #3970（Threads 回覆鏈）貼出去之後，驗證階段拿到的
+  //   貼文內容是**別的 job 的文案**（#3032 的「絲襪奶茶沒有絲襪?」+ 4 張圖），
+  //   而回覆鏈自己的內容（純文字）完全沒出現。
+  //   → publisher 回傳的 media id 指向了別的貼文。
+  //
+  //   這裡加一道確認：把剛發布的貼文讀回來，看它的 text 開頭
+  //   是不是我們這次要送的內容。不是 → 立刻當成不可重試的錯誤，
+  //   不要再發一次（重發只會讓帳號上多一則不對的貼文）。
+  if (text) {
+    const expectPrefix = text.replace(/^\s+/, '').slice(0, 20);
+    try {
+      const res = await graphFetch<{ text?: string }>(
+        `${THREADS_BASE}/${mediaId}?fields=text`,
+        token,
+        { retries: 0 }
+      );
+      const actual = String(res.data?.text ?? '').replace(/^\s+/, '');
+      if (expectPrefix && !actual.startsWith(expectPrefix)) {
+        const detail =
+          `發布結果不符預期：media ${mediaId} 的內容開頭是「${actual.slice(0, 24)}」，` +
+          `預期「${expectPrefix.slice(0, 24)}」`;
+        stages.push({ step: 'verify_identity', ok: false, detail });
+        // 不可重試：重發只會多一則不對的貼文
+        return fail(stages, 'verify_identity', detail, false, detail);
+      }
+      stages.push({
+        step: 'verify_identity',
+        ok: true,
+        detail: 'media id 與送出內容一致',
+      });
+    } catch (e) {
+      // 讀不到就放行（不因確認步驟本身失敗而擋掉成功的發布）
+      const err = describeError(e);
+      stages.push({
+        step: 'verify_identity',
+        ok: true,
+        detail: `無法確認（不阻擋）：${scrubToken(err, token).slice(0, 80)}`,
+      });
+    }
+  }
+
   // Threads API 未提供穩定的 permalink 欄位 → 回傳 null（不影響成功判定）
   return { ok: true, contentId: mediaId, permalink: null, error: null, retryable: false, stages };
 }
