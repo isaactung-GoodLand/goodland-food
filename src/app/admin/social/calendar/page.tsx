@@ -21,7 +21,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
-interface CalendarItem {
+export interface CalendarItem {
   id: number;
   platform: string;
   status: string;
@@ -90,6 +90,79 @@ function firstLine(caption: string, max = 24): string {
   return line.length > max ? `${line.slice(0, max)}…` : line;
 }
 
+export interface CalendarSlotEntry {
+  item: CalendarItem;
+  /** 層級：0 = 主貼、1 = 自回覆 */
+  depth: 0 | 1;
+}
+
+export interface CalendarSlot {
+  /** 這個時段唯一的時間字串 */
+  time: string;
+  /** 該時段的內容（主貼 + 它們的自回覆） */
+  entries: CalendarSlotEntry[];
+}
+
+/**
+ * ⭐ 2026-12-27：依「日期 → 時段」分組（抽出成純函式以便測試）。
+ *
+ * ⚠️ 這裡踩過一個嚴重的坑：原本寫成
+ *      `const daySlots = out.get(k) ?? []`
+ *    → 拿到的是**空的暫存陣列**，push 進去的東西沒有留在 map 上
+ *    → map 永遠是空的 → 月曆格子全部空白
+ *    （但「本月 N 則排定」的計數是另外用 items 算的 → 看起來像有資料，實際格子是空的）
+ *
+ * → 必須拿到 map 裡**同一個**陣列參考（沒有才建立並 set 回去）。
+ */
+export function buildSlotsByDay(items: CalendarItem[]): Map<string, CalendarSlot[]> {
+  const out = new Map<string, CalendarSlot[]>();
+
+  // 先找出每筆回覆的主貼
+  const parentOf = new Map<number, CalendarItem>();
+  for (const it of items) {
+    if (it.reply_to_job_id) {
+      const p = items.find((x) => x.id === it.reply_to_job_id);
+      if (p) parentOf.set(it.id, p);
+    }
+  }
+
+  for (const it of items) {
+    if (!it.scheduled_for) continue;
+    const k = dayKey(new Date(it.scheduled_for));
+    const timeKey = fmtTime(it.scheduled_for);
+    const depth: 0 | 1 = it.reply_to_job_id ? 1 : 0;
+
+    // ⚠️ 拿到 map 裡同一個陣列參考（沒有才建立）→ push 才會留在 map 上
+    let daySlots = out.get(k);
+    if (!daySlots) {
+      daySlots = [];
+      out.set(k, daySlots);
+    }
+    let slot = daySlots.find((s) => s.time === timeKey);
+    if (!slot) {
+      slot = { time: timeKey, entries: [] };
+      daySlots.push(slot);
+    }
+    slot.entries.push({ item: it, depth });
+  }
+
+  // 每個時段內：主貼在前，自回覆依 id 排；時段依時間排
+  for (const daySlots of out.values()) {
+    for (const slot of daySlots) {
+      slot.entries.sort(
+        (a, b) => a.depth - b.depth || a.item.id - b.item.id
+      );
+    }
+    daySlots.sort(
+      (a, b) =>
+        a.time.localeCompare(b.time) ||
+        (a.entries[0]?.item.id ?? 0) - (b.entries[0]?.item.id ?? 0)
+    );
+  }
+
+  return out;
+}
+
 export default function SocialCalendarPage() {
   /** 行事曆目前顯示的月份（該月 1 號） */
   const [month, setMonth] = useState<Date>(() => {
@@ -144,80 +217,16 @@ export default function SocialCalendarPage() {
   }, [items]);
 
   /**
-   * ⭐ 2026-12-27：把回覆接回它的主貼底下。
+   * ⭐ 2026-12-27：把回覆接回它的主貼底下 + 依時段分組。
    *
    * 原本：主貼與回覆各自帶 scheduled_for（或回覆是 NULL）→ 同一個時段
    *      會出現好幾條重複的時間標籤，看起來雜亂。
    *
    * → 改成：**一個時段只顯示一次時間**，該時段底下的貼文（含自回覆）一起列。
+   *
+   * ⚠️ 邏輯在 buildSlotsByDay()（純函式，可測）→ 別在這裡重寫一份。
    */
-  interface SlotEntry {
-    /** 這個時段唯一的時間字串 */
-    time: string;
-    /** 該時段的內容（主貼 + 它們的自回覆） */
-    entries: Array<{
-      item: CalendarItem;
-      /** 層級：0 = 主貼、1 = 自回覆 */
-      depth: 0 | 1;
-    }>;
-  }
-
-  /** 依日期分組，每個日期再依「時段」分組（同一時段只顯示一次時間） */
-  const slotsByDay = useMemo(() => {
-    const out = new Map<string, SlotEntry[]>();
-
-    // 先找出每筆回覆的主貼
-    const parentOf = new Map<number, CalendarItem>();
-    for (const it of items) {
-      if (it.reply_to_job_id) {
-        const p = items.find((x) => x.id === it.reply_to_job_id);
-        if (p) parentOf.set(it.id, p);
-      }
-    }
-
-    for (const it of items) {
-      if (!it.scheduled_for) continue;
-      const k = dayKey(new Date(it.scheduled_for));
-
-      // ⚠️ 自回覆不自己排時間 → 沿用主貼的時間（顯示為同一時段、縮排在主貼下）
-      let timeKey = fmtTime(it.scheduled_for);
-      let depth: 0 | 1 = 0;
-      let sortKey = new Date(it.scheduled_for).getTime();
-
-      if (it.reply_to_job_id) {
-        const parent = parentOf.get(it.id);
-        if (parent?.scheduled_for) {
-          timeKey = fmtTime(parent.scheduled_for);
-          sortKey = new Date(parent.scheduled_for).getTime();
-          depth = 1;
-        }
-      }
-
-      const daySlots = out.get(k) ?? [];
-      let slot = daySlots.find((s) => s.time === timeKey);
-      if (!slot) {
-        slot = { time: timeKey, entries: [] };
-        daySlots.push(slot);
-      }
-      slot.entries.push({ item: it, depth });
-    }
-
-    // 每個時段內：主貼在前，自回覆依 id 排；時段依時間排
-    for (const daySlots of out.values()) {
-      for (const slot of daySlots) {
-        slot.entries.sort(
-          (a, b) => a.depth - b.depth || a.item.id - b.item.id
-        );
-      }
-      daySlots.sort(
-        (a, b) =>
-          a.time.localeCompare(b.time) ||
-          (a.entries[0]?.item.id ?? 0) - (b.entries[0]?.item.id ?? 0)
-      );
-    }
-
-    return out;
-  }, [items]);
+  const slotsByDay = useMemo(() => buildSlotsByDay(items), [items]);
 
   /** 這個月的格子（含前後補滿 6 週） */
   const cells = useMemo(() => {
@@ -309,7 +318,7 @@ export default function SocialCalendarPage() {
    * → 表格只顯示「本月」的 → 從 slotsByDay 篩出本月那些天。
    */
   const monthSlots = useMemo(() => {
-    const out: SlotEntry[] = [];
+    const out: CalendarSlot[] = [];
     for (const daySlots of slotsByDay.values()) {
       for (const slot of daySlots) {
         const first = slot.entries[0]?.item;
