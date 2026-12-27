@@ -428,7 +428,9 @@ export async function publishThreadsPost(input: ThreadsPublishInput): Promise<Pu
         { retries: 0 }
       );
       const actual = String(res.data?.text ?? '').replace(/^\s+/, '');
-      if (expectPrefix && !actual.startsWith(expectPrefix)) {
+      // ⚠️ 讀不到 text（空字串）→ 沒有足夠資訊判斷 → 放行，不要擋掉成功的發布。
+      //    只有「明確讀到不同的內容」才算失敗。
+      if (actual && expectPrefix && !actual.startsWith(expectPrefix)) {
         const detail =
           `發布結果不符預期：media ${mediaId} 的內容開頭是「${actual.slice(0, 24)}」，` +
           `預期「${expectPrefix.slice(0, 24)}」`;
