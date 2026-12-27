@@ -248,6 +248,18 @@ export async function ensurePublishTable(): Promise<void> {
     `CREATE INDEX IF NOT EXISTS idx_social_jobs_signature
        ON social_publish_jobs (platform, target_account_id, content_signature)`
   );
+  // ⭐ 2026-12-27：連續失敗計數 + 錯誤指紋（熔斷用）
+  //    consecutive_failures = 同一個錯誤指紋連續失敗幾次
+  //    last_error_fingerprint = 上一個錯誤的指紋
+  //    （attempts 是累計的，不能用來判斷「連續」）
+  await pool.query(
+    `ALTER TABLE social_publish_jobs
+       ADD COLUMN IF NOT EXISTS consecutive_failures INTEGER NOT NULL DEFAULT 0`
+  );
+  await pool.query(
+    `ALTER TABLE social_publish_jobs
+       ADD COLUMN IF NOT EXISTS last_error_fingerprint VARCHAR(64)`
+  );
   // ⭐ 2026-12-26：回覆鏈（自回串加速）
   //    reply_after_seconds = 相對主貼發布時間的延遲（90 = 90 秒自回串）
   await pool.query(
@@ -907,7 +919,49 @@ export async function markPublished(
  *
  * - 可重試 且 還沒達到重試上限 → 退回 'approved',等下次 dispatch 再取
  * - 否則(不可重試 / 達上限)→ 'needs_review',交人工處理
+ *
+ * ⭐ 2026-12-27：加上「相同錯誤指紋」熔斷。
+ *
+ * 事故背景：#3969 / #3970（Threads 回覆鏈）的 attempts 累積到 118 / 116，
+ * 但 max_attempts 原本比較大 → 每 15 分鐘的 dispatcher 就重試一次，
+ * 每次錯誤訊息**完全相同**（reply_to_id 串文失敗）。
+ *
+ * 問題在於「重試」對這類錯誤有意義嗎？
+ *   - 網路錯誤 → 有意義（重試可能成功）
+ *   - 權限不足 → 沒意義，但 retryable 已經是 false
+ *   - **內容/串文邏輯錯誤 → 完全沒意義**，重試 100 次結果一樣
+ *
+ * 所以：用錯誤訊息的指紋（正規化後取雜湊）記錄「這個錯誤已經試過幾次」，
+ * 同一個指紋連續失敗到門檻 → 直接 needs_review，不再消耗重試額度。
+ *
+ * ⚠️ 門檻不能太高：真正的網路斷線通常一兩次就恢復。
+ *    預設 3 次（同一個錯誤連續 3 次 → 停）。
  */
+const ERROR_FINGERPRINT_THRESHOLD = 3;
+
+/** 把錯誤訊息正規化成指紋：去掉時間戳、數字等易變部分。 */
+export function errorFingerprint(error: string): string {
+  return error
+    .replace(/\d{4}-\d{2}-\d{2}[T ]?[\d:.]*Z?/g, '<ts>')
+    .replace(/\b\d+\b/g, '<n>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300);
+}
+
+/** 錯誤指紋存進 VARCHAR(64) → 取雜湊。 */
+export function fingerprintHash(error: string): string {
+  // 不用 crypto（避免在純邏輯測試裡拉進 node 依賴）：
+  // FNV-1a 32-bit + 長度 → 夠用來判斷「是不是同一個錯誤」
+  const s = errorFingerprint(error);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `${h.toString(16).padStart(8, '0')}-${s.length}`;
+}
+
 export async function markFailed(
   id: number,
   error: string,
@@ -915,6 +969,65 @@ export async function markFailed(
   maxAttempts?: number
 ): Promise<void> {
   await ensurePublishTable();
+  const message = error.slice(0, 500);
+
+  if (retryable) {
+    const fp = fingerprintHash(message);
+
+    // 讀上一個錯誤的指紋 + 連續失敗計數
+    const { rows } = await pool.query(
+      `SELECT last_error_fingerprint, consecutive_failures
+         FROM social_publish_jobs WHERE id = $1`,
+      [id]
+    );
+    const prevFp = rows[0]?.last_error_fingerprint as string | null | undefined;
+    const prevCount = Number(rows[0]?.consecutive_failures ?? 0);
+
+    // 同一個錯誤連續失敗 → 次數 +1；換了錯誤 → 重新從 1 開始算
+    const consecutive = prevFp === fp ? prevCount + 1 : 1;
+
+    if (consecutive >= ERROR_FINGERPRINT_THRESHOLD) {
+      // 同一個錯誤連續 3 次 → 熔斷，交人工，不再消耗重試額度
+      await pool.query(
+        `UPDATE social_publish_jobs
+            SET status = 'needs_review',
+                last_error = $2,
+                retryable = FALSE,
+                consecutive_failures = $3,
+                last_error_fingerprint = $4,
+                updated_at = NOW()
+          WHERE id = $1`,
+        [
+          id,
+          `同一錯誤連續失敗 ${consecutive} 次（熔斷）：${message}`,
+          consecutive,
+          fp,
+        ]
+      );
+      return;
+    }
+
+    // 還沒到門檻 → 記錄指紋與次數，然後照原本的邏輯決定要不要退回 approved
+    await pool.query(
+      `UPDATE social_publish_jobs
+          SET consecutive_failures = $2,
+              last_error_fingerprint = $3,
+              updated_at = NOW()
+        WHERE id = $1`,
+      [id, consecutive, fp]
+    );
+  } else {
+    // 不可重試 → 次數歸零（下次失敗是新的起點）
+    await pool.query(
+      `UPDATE social_publish_jobs
+          SET consecutive_failures = 0,
+              last_error_fingerprint = NULL,
+              updated_at = NOW()
+        WHERE id = $1`,
+      [id]
+    );
+  }
+
   await pool.query(
     `UPDATE social_publish_jobs
         SET status = CASE
@@ -925,7 +1038,7 @@ export async function markFailed(
             retryable = $3,
             updated_at = NOW()
       WHERE id = $1`,
-    [id, error.slice(0, 500), retryable, maxAttempts ?? null]
+    [id, message, retryable, maxAttempts ?? null]
   );
 }
 
