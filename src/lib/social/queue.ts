@@ -1177,29 +1177,39 @@ export async function claimDue(
     nextParam += onlyIds.length;
   }
 
-  const { rows } = await pool.query(
-    // ⚠️ 2026-12-27：外層 UPDATE 加上自己的 status 條件（原本只有 id IN (...)）。
-    //
-    // 原本是 `UPDATE ... WHERE id IN (SELECT j.id FROM ... WHERE j.status='approved' ...)`。
-    // 那個形式只讓子查詢負責篩選 id，外層 UPDATE 沒有任何自己的條件 →
-    // 在 READ COMMITTED 下，子查詢的快照與外層 UPDATE 的實際更新之間有落差，
-    // 可能撈到已經不是 approved 的 job。
-    //
-    // 加上 `status = 'approved'` 後，外層 UPDATE 會在鎖定後重新評估條件，
-    // 拿到最新狀態才決定要不要更新 → 不會撈到 needs_review 的 job。
-    `UPDATE social_publish_jobs
-        SET status = 'publishing', attempts = attempts + 1, updated_at = NOW()
-      WHERE status = 'approved'
-        AND id IN (
-          SELECT j.id FROM social_publish_jobs j
-           WHERE ${conditions.join(' AND ')}
-           ORDER BY j.created_at
-           LIMIT $1
-           FOR UPDATE SKIP LOCKED
-        )
-      RETURNING ${JOB_COLUMNS}`,
-    [capped, ...params]
-  );
+  // ⚠️⚠️⚠️ 2026-12-27 修掉的 production bug：LIMIT 被忽略 → limit 從來沒生效過
+  //
+  // 症狀：`dispatchPublishes({ limit: 1 })` 會處理**全部** approved 的 job
+  //       （實測 3 筆），測試「limit 參數生效」失敗（expected 1, received 3）。
+  //
+  // 根因（Postgres 的 semi-join 拍平）：
+  //   UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)
+  //   → Postgres 把 `IN (SELECT)` 拍平成 semi-join → **子查詢的 LIMIT 被丟掉**
+  //   → 結果是所有符合條件的列都被更新（不只 n 筆）
+  //
+  // psql 直接驗證（三筆 approved）：
+  //   E) UPDATE + id IN (SELECT ... LIMIT 1 FOR UPDATE SKIP LOCKED) → UPDATE 3 ❌
+  //   F) WITH picked AS (SELECT ... LIMIT 1 ...) UPDATE + id IN (SELECT id FROM picked)
+  //      → UPDATE 1 ✅
+  //
+  // 修法：先用 CTE 把要取的 id **具體化**（Postgres 對含 FOR UPDATE 的 CTE
+  //       會自動 MATERIALIZED；我們顯式寫 MATERIALIZED 讓意圖清楚、不靠版本行為），
+  //       再拿那批 id 去 UPDATE。
+  const SQL_TEXT = `
+    WITH picked AS MATERIALIZED (
+      SELECT j.id FROM social_publish_jobs j
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY j.created_at
+       LIMIT $1
+       FOR UPDATE SKIP LOCKED
+    )
+    UPDATE social_publish_jobs
+       SET status = 'publishing', attempts = attempts + 1, updated_at = NOW()
+     WHERE status = 'approved'
+       AND id IN (SELECT id FROM picked)
+    RETURNING ${JOB_COLUMNS}`;
+
+  const { rows } = await pool.query(SQL_TEXT, [capped, ...params]);
   return rows.map((r) => normalizeJob(r));
 }
 

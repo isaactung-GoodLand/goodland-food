@@ -12,9 +12,9 @@
  *   - handoff 寫入後能被通知腳本撈到
  */
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import crypto from 'node:crypto';
-import { POST } from '@/app/api/webhook/line/route';
+import { POST, __test } from '@/app/api/webhook/line/route';
 import {
   ensureChatTables,
   listPendingHandoffs,
@@ -32,6 +32,8 @@ let sentReplies: Array<{ token: string; text: string }> = [];
 beforeAll(async () => {
   process.env.LINE_CHANNEL_SECRET = TEST_SECRET;
   process.env.LINE_CHANNEL_ACCESS_TOKEN = 'test-access-token';
+  // ⭐ 2026-12-27：LINE 客服預設是「停用」→ 測試要明確打開才測得動
+  __test.setEnabled(true);
   await ensureChatTables();
 });
 
@@ -100,6 +102,60 @@ describe('LINE webhook 端到端', () => {
     const res = await POST(req);
     expect(res.status).toBe(503);
     process.env.LINE_CHANNEL_SECRET = saved;
+  });
+
+  /**
+   * ⭐ 2026-12-27：LINE 客服暫停狀態的行為
+   *
+   * Isaac：「LINE客服的暫時先停止後續調整完再來用」
+   *
+   * 停用時必須：
+   *   - 回 200（LINE 端不重試、不告警）
+   *   - 不回覆客人
+   *   - 不產 handoff（不堆待處理問題）
+   *   - 簽章錯誤仍要 401（不能變成無門檻的公開端點）
+   */
+  describe('停用開關（ENABLE_LINE_CHAT=false）', () => {
+    afterEach(() => {
+      __test.setEnabled(true); // 還原給其他測試
+    });
+
+    it('原始碼的預設常數是停用（正式環境不會被測試改掉）', async () => {
+      // ⭐ 用「讀原始碼」驗，而不是讀執行中的變數
+      //    （beforeAll 已把執行中的值設成 true）
+      const { readFileSync } = await import('node:fs');
+      const src = readFileSync(
+        new URL('../../src/app/api/webhook/line/route.ts', import.meta.url),
+        'utf8'
+      );
+      expect(src).toMatch(/let ENABLE_LINE_CHAT = false;/);
+    });
+
+    it('停用時 → 回 200、不回覆、不產 handoff', async () => {
+      __test.setEnabled(false);
+      const uid = `u-disabled-${Date.now()}`;
+      const { res, json } = await post('煮茶機要煮多久', uid);
+
+      expect(res.status).toBe(200);
+      expect(json.disabled).toBe(true);
+      expect(json.processed).toBe(0);
+      // 不回覆客人
+      expect(sentReplies.length).toBe(0);
+      // 不產 handoff
+      const pending = await listPendingHandoffs(100);
+      expect(pending.find((h) => h.sender_id === uid)).toBeUndefined();
+    });
+
+    it('停用時簽章錯誤仍要 401（不能變成公開端點）', async () => {
+      __test.setEnabled(false);
+      const req = new Request('https://example.test/api/webhook/line', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-line-signature': 'bogus' },
+        body: JSON.stringify({ events: [] }),
+      });
+      const res = await POST(req);
+      expect(res.status).toBe(401);
+    });
   });
 
   it('簽章錯誤 → 401', async () => {

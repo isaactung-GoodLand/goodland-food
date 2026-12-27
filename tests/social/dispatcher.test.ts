@@ -148,16 +148,23 @@ async function draft(opts: {
 /**
  * 清掉本檔案建立的所有測試資料,確保每個 case 都從乾淨的佇列開始。
  *
- * 清理條件有兩個(OR):
+ * 清理條件有三個(OR):
  *  1. target_account_id 有 TAG 前綴 —— 一般測試建立的 job
  *  2. caption = '沒有目標帳號' —— case 7 刻意把 target_account_id 清成空字串
  *     來模擬「沒有目標帳號」,該筆沒有前綴可抓,只能用 caption 認。
+ *  3. ⚠️ 2026-12-27 補的：target_account_id = 'PENDING_OAUTH'
+ *     —— case 15c 刻意用佔位 target id 測「不會拿去打 API」，
+ *     那筆既沒有 TAG 前綴、caption 也不是「沒有目標帳號」
+ *     → 原本 cleanup 抓不到 → 殘留在測試庫
+ *     → 下一次「全域取件」的測試（沒有 targetPrefix 的那種）會撿到它
+ *     → 實測造成「limit 參數生效」失敗（claimed 3 筆而不是 1 筆）。
  */
 async function cleanup() {
   await pool.query(
     `DELETE FROM social_publish_jobs
       WHERE target_account_id LIKE $1
-         OR caption = '沒有目標帳號'`,
+         OR caption = '沒有目標帳號'
+         OR target_account_id = 'PENDING_OAUTH'`,
     [`${TAG}%`]
   );
 }
