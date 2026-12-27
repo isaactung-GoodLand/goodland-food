@@ -124,7 +124,13 @@ export default function SocialCalendarPage() {
     load();
   }, [load]);
 
-  /** 依日期分組 */
+  /**
+   * 依日期分組
+   *
+   * ⭐ 2026-12-27：自回覆的時間由「主貼 published_at + 延遲」決定，
+   *    而 published_at 只有已發布的主貼才有 → 用主貼的排定時間 + 延遲推算，
+   *    讓回覆在行事曆上落在正確的位置（不會全部掉到「未排程」）。
+   */
   const byDay = useMemo(() => {
     const map = new Map<string, CalendarItem[]>();
     for (const it of items) {
@@ -135,6 +141,82 @@ export default function SocialCalendarPage() {
       map.set(k, list);
     }
     return map;
+  }, [items]);
+
+  /**
+   * ⭐ 2026-12-27：把回覆接回它的主貼底下。
+   *
+   * 原本：主貼與回覆各自帶 scheduled_for（或回覆是 NULL）→ 同一個時段
+   *      會出現好幾條重複的時間標籤，看起來雜亂。
+   *
+   * → 改成：**一個時段只顯示一次時間**，該時段底下的貼文（含自回覆）一起列。
+   */
+  interface SlotEntry {
+    /** 這個時段唯一的時間字串 */
+    time: string;
+    /** 該時段的內容（主貼 + 它們的自回覆） */
+    entries: Array<{
+      item: CalendarItem;
+      /** 層級：0 = 主貼、1 = 自回覆 */
+      depth: 0 | 1;
+    }>;
+  }
+
+  /** 依日期分組，每個日期再依「時段」分組（同一時段只顯示一次時間） */
+  const slotsByDay = useMemo(() => {
+    const out = new Map<string, SlotEntry[]>();
+
+    // 先找出每筆回覆的主貼
+    const parentOf = new Map<number, CalendarItem>();
+    for (const it of items) {
+      if (it.reply_to_job_id) {
+        const p = items.find((x) => x.id === it.reply_to_job_id);
+        if (p) parentOf.set(it.id, p);
+      }
+    }
+
+    for (const it of items) {
+      if (!it.scheduled_for) continue;
+      const k = dayKey(new Date(it.scheduled_for));
+
+      // ⚠️ 自回覆不自己排時間 → 沿用主貼的時間（顯示為同一時段、縮排在主貼下）
+      let timeKey = fmtTime(it.scheduled_for);
+      let depth: 0 | 1 = 0;
+      let sortKey = new Date(it.scheduled_for).getTime();
+
+      if (it.reply_to_job_id) {
+        const parent = parentOf.get(it.id);
+        if (parent?.scheduled_for) {
+          timeKey = fmtTime(parent.scheduled_for);
+          sortKey = new Date(parent.scheduled_for).getTime();
+          depth = 1;
+        }
+      }
+
+      const daySlots = out.get(k) ?? [];
+      let slot = daySlots.find((s) => s.time === timeKey);
+      if (!slot) {
+        slot = { time: timeKey, entries: [] };
+        daySlots.push(slot);
+      }
+      slot.entries.push({ item: it, depth });
+    }
+
+    // 每個時段內：主貼在前，自回覆依 id 排；時段依時間排
+    for (const daySlots of out.values()) {
+      for (const slot of daySlots) {
+        slot.entries.sort(
+          (a, b) => a.depth - b.depth || a.item.id - b.item.id
+        );
+      }
+      daySlots.sort(
+        (a, b) =>
+          a.time.localeCompare(b.time) ||
+          (a.entries[0]?.item.id ?? 0) - (b.entries[0]?.item.id ?? 0)
+      );
+    }
+
+    return out;
   }, [items]);
 
   /** 這個月的格子（含前後補滿 6 週） */
@@ -157,9 +239,21 @@ export default function SocialCalendarPage() {
     return out;
   }, [month]);
 
-  /** 沒有排定時間的貼文 */
+  /**
+   * 沒有排定時間的貼文。
+   *
+   * ⭐ 2026-12-27：**排除自回覆**。
+   *    自回覆的時間由主貼決定（沒有自己的 scheduled_for），
+   *    把它列進「尚未排定」會讓清單看起來有几十則待處理 → 其實不需要管。
+   */
   const unscheduled = useMemo(
-    () => items.filter((it) => !it.scheduled_for && it.status !== 'published'),
+    () =>
+      items.filter(
+        (it) =>
+          !it.scheduled_for &&
+          it.status !== 'published' &&
+          !it.reply_to_job_id
+      ),
     [items]
   );
 
@@ -208,6 +302,34 @@ export default function SocialCalendarPage() {
       ).length,
     [items, month]
   );
+
+  /**
+   * ⭐ 2026-12-27：本月的時段清單（每個時段一列，底下帶該時段的所有貼文）。
+   *
+   * → 表格只顯示「本月」的 → 從 slotsByDay 篩出本月那些天。
+   */
+  const monthSlots = useMemo(() => {
+    const out: SlotEntry[] = [];
+    for (const daySlots of slotsByDay.values()) {
+      for (const slot of daySlots) {
+        const first = slot.entries[0]?.item;
+        if (!first?.scheduled_for) continue;
+        const d = new Date(first.scheduled_for);
+        if (
+          d.getMonth() === month.getMonth() &&
+          d.getFullYear() === month.getFullYear()
+        ) {
+          out.push(slot);
+        }
+      }
+    }
+    out.sort(
+      (a, b) =>
+        a.time.localeCompare(b.time) ||
+        (a.entries[0]?.item.id ?? 0) - (b.entries[0]?.item.id ?? 0)
+    );
+    return out;
+  }, [slotsByDay, month]);
 
   return (
     <div className="mx-auto max-w-6xl p-4">
@@ -261,7 +383,7 @@ export default function SocialCalendarPage() {
           {/* 月曆格 */}
           <div className="grid grid-cols-7 gap-1">
             {cells.map((c) => {
-              const list = byDay.get(c.key) ?? [];
+              const daySlots = slotsByDay.get(c.key) ?? [];
               return (
                 <div
                   key={c.key}
@@ -277,27 +399,41 @@ export default function SocialCalendarPage() {
                     {c.day}
                   </div>
                   <div className="space-y-1">
-                    {list.map((it) => (
-                      <div
-                        key={it.id}
-                        className={`rounded border px-1 py-0.5 text-[10px] leading-tight ${
-                          STATUS_STYLE[it.status] ?? 'bg-gray-50 text-gray-600 border-gray-200'
-                        }`}
-                        title={`#${it.id} ${PLATFORM_LABEL[it.platform] ?? it.platform} · ${
-                          STATUS_LABEL[it.status] ?? it.status
-                        }${it.content_type === 'culture' ? ' · 文化篇' : ' · 產品篇'}`}
-                      >
-                        <div className="flex items-center gap-1">
-                          <span className="font-mono">
-                            {fmtTime(it.scheduled_for)}
-                          </span>
-                          {it.reply_to_job_id && (
-                            <span title="自回串" className="text-[9px]">
-                              ↩
-                            </span>
-                          )}
-                          <span className="truncate">{firstLine(it.caption, 12)}</span>
+                    {/* ⭐ 2026-12-27：一個時段只顯示一次時間，其下列出該時段所有貼文 */}
+                    {daySlots.map((slot) => (
+                      <div key={slot.time} className="space-y-0.5">
+                        <div className="text-[9px] font-mono text-gray-400">
+                          {slot.time}
                         </div>
+                        {slot.entries.map(({ item: it, depth }) => (
+                          <div
+                            key={it.id}
+                            className={`rounded border px-1 py-0.5 text-[10px] leading-tight ${
+                              depth === 1
+                                ? 'ml-2 border-l-2 border-l-purple-300 border-gray-100 bg-purple-50/50 text-purple-900'
+                                : STATUS_STYLE[it.status] ??
+                                  'border-gray-200 bg-gray-50 text-gray-600'
+                            }`}
+                            title={`#${it.id} ${PLATFORM_LABEL[it.platform] ?? it.platform} · ${
+                              STATUS_LABEL[it.status] ?? it.status
+                            }${
+                              it.content_type === 'culture'
+                                ? ' · 文化篇'
+                                : it.content_type === 'reply'
+                                  ? ' · 自回覆'
+                                  : ' · 產品篇'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1">
+                              {depth === 1 && (
+                                <span className="text-[9px]">↩</span>
+                              )}
+                              <span className="truncate">
+                                {firstLine(it.caption, 12)}
+                              </span>
+                            </div>
+                          </div>
+                        ))}
                       </div>
                     ))}
                   </div>
@@ -393,27 +529,27 @@ export default function SocialCalendarPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {items
-                    .filter(
-                      (it) =>
-                        it.scheduled_for &&
-                        new Date(it.scheduled_for).getMonth() === month.getMonth() &&
-                        new Date(it.scheduled_for).getFullYear() === month.getFullYear()
-                    )
-                    .sort((a, b) =>
-                      String(a.scheduled_for).localeCompare(String(b.scheduled_for))
-                    )
-                    .map((it) => (
-                      <tr key={it.id} className="border-t border-gray-100">
+                  {/* ⭐ 2026-12-27：同一時段只顯示一次時間；自回覆縮排在主貼下 */}
+                  {monthSlots.map((slot) =>
+                    slot.entries.map(({ item: it, depth }, idx) => (
+                      <tr
+                        key={it.id}
+                        className={`border-t border-gray-100 ${
+                          depth === 1 ? 'bg-purple-50/40' : ''
+                        }`}
+                      >
                         <td className="whitespace-nowrap px-2 py-1.5 font-mono">
-                          {new Date(it.scheduled_for!).toLocaleString('zh-TW', {
-                            month: '2-digit',
-                            day: '2-digit',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
+                          {/* 只在該時段的第一列顯示時間 */}
+                          {idx === 0 ? (
+                            <span className="font-medium">{slot.time}</span>
+                          ) : (
+                            <span className="text-gray-300">〃</span>
+                          )}
                         </td>
-                        <td className="px-2 py-1.5 font-mono text-gray-500">{it.id}</td>
+                        <td className="px-2 py-1.5 font-mono text-gray-500">
+                          {depth === 1 ? '↩ ' : ''}
+                          {it.id}
+                        </td>
                         <td className="px-2 py-1.5">
                           {PLATFORM_LABEL[it.platform] ?? it.platform}
                         </td>
@@ -427,21 +563,41 @@ export default function SocialCalendarPage() {
                           </span>
                         </td>
                         <td className="max-w-[280px] truncate px-2 py-1.5">
+                          {it.content_type === 'reply' ? (
+                            <span className="mr-1 rounded bg-purple-100 px-1 text-[10px] font-medium text-purple-800">
+                              自回覆
+                            </span>
+                          ) : null}
                           {firstLine(it.caption, 40)}
                         </td>
                         <td className="px-2 py-1.5">
-                          {it.media_is_video ? '影片' : it.has_media ? '圖片' : '純文字'}
+                          {it.media_is_video
+                            ? '影片'
+                            : it.has_media
+                              ? '圖片'
+                              : '純文字'}
                         </td>
                         <td className="px-2 py-1.5">
-                          <button
-                            onClick={() => startEdit(it)}
-                            className="rounded border border-gray-300 px-2 py-0.5 hover:bg-gray-50"
-                          >
-                            改時間
-                          </button>
+                          {depth === 1 ? (
+                            /* ⭐ 自回覆的時間由主貼決定 → 不能改 */
+                            <span
+                              className="text-[10px] text-gray-400"
+                              title="自回覆時間由主貼發布時間決定"
+                            >
+                              隨主貼
+                            </span>
+                          ) : (
+                            <button
+                              onClick={() => startEdit(it)}
+                              className="rounded border border-gray-300 px-2 py-0.5 hover:bg-gray-50"
+                            >
+                              改時間
+                            </button>
+                          )}
                         </td>
                       </tr>
-                    ))}
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>

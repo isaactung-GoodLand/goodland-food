@@ -41,6 +41,12 @@ interface DraftJob {
   scheduled_for: string | null;
   created_at: string;
   last_error: string | null;
+  /** ⭐ 2026-12-27：這則是某則主貼的自回覆（reply_to_job_id = 主貼 id） */
+  reply_to_job_id: number | null;
+  /** ⭐ 2026-12-27：回覆延遲秒數（0 = 立刻、900 = 15 分鐘） */
+  reply_after_seconds: number | null;
+  /** ⭐ 2026-12-27：回覆角色（supplement / reflect） */
+  reply_style: string | null;
 }
 
 /** 每張草稿的編輯狀態（未儲存）。 */
@@ -254,6 +260,55 @@ export default function SocialDraftsPage() {
     }
   }, [jobs, filter]);
 
+  /**
+   * ⭐ 2026-12-27：排序 —— 主貼在前，它的自回覆緊接著排在後面。
+   *
+   * 為什麼要排
+   * ----------
+   * 原本是「按 created_at」→ 主貼與它的兩則回覆交錯在整個清單裡
+   * → 審核台看起來雜亂，也看不出哪則回覆屬於哪則主貼。
+   *
+   * → 改成：先把所有主貼照原順序排，再把每則主貼的自回覆插在它後面
+   *    （回覆之間依「立刻 → 15 分鐘」排）。
+   */
+  const ordered = useMemo(() => {
+    const repliesByParent = new Map<number, DraftJob[]>();
+    const parents: DraftJob[] = [];
+
+    for (const j of filtered) {
+      if (j.reply_to_job_id) {
+        const list = repliesByParent.get(j.reply_to_job_id) ?? [];
+        list.push(j);
+        repliesByParent.set(j.reply_to_job_id, list);
+      } else {
+        parents.push(j);
+      }
+    }
+
+    // 回覆之間：立刻（afterSeconds 小）在前
+    for (const list of repliesByParent.values()) {
+      list.sort(
+        (a, b) =>
+          (a.reply_after_seconds ?? 0) - (b.reply_after_seconds ?? 0) ||
+          a.id - b.id
+      );
+    }
+
+    const out: DraftJob[] = [];
+    for (const p of parents) {
+      out.push(p);
+      const replies = repliesByParent.get(p.id);
+      if (replies) out.push(...replies);
+    }
+    // ⚠️ 找不到主貼的回覆（主貼被刪／被軟關閉）→ 還是顯示，不要讓它消失
+    for (const [, list] of repliesByParent) {
+      for (const r of list) {
+        if (!out.includes(r)) out.push(r);
+      }
+    }
+    return out;
+  }, [filtered]);
+
   const stats = useMemo(
     () => ({
       all: jobs.length,
@@ -445,19 +500,38 @@ export default function SocialDraftsPage() {
       );
       return;
     }
+
+    // ⭐ 2026-12-27：回覆草稿**不排時間**（時間由主貼的發布時間 + 延遲決定）
+    //    → 不要求設定排定時間，直接核准。
+    const isReply = !!job.reply_to_job_id;
+
     const raw = schedules[job.id];
-    if (!raw) {
+    if (!isReply && !raw) {
       setError('請設定排定時間');
       return;
     }
-    const when = new Date(raw);
-    if (Number.isNaN(when.getTime())) {
-      setError('排定時間格式無效');
-      return;
+    const when = new Date(raw ?? '');
+    if (!isReply) {
+      if (Number.isNaN(when.getTime())) {
+        setError('排定時間格式無效');
+        return;
+      }
+      if (when.getTime() < Date.now()) {
+        setError('排定時間不得早於當下');
+        return;
+      }
     }
-    if (when.getTime() < Date.now()) {
-      setError('排定時間不得早於當下');
-      return;
+
+    // ⭐ 2026-12-27：核准主貼會**連帶核准它的自回覆鏈** → 先告知數量
+    const replyCount = jobs.filter(
+      (j) => j.reply_to_job_id === job.id && j.status === 'draft'
+    ).length;
+    if (!isReply && replyCount > 0) {
+      const ok = confirm(
+        `核准 #${job.id} 會**連帶核准 ${replyCount} 則自回覆**（發文後立刻回 1 則、15 分鐘後再回 1 則）。\n\n` +
+          `確定要一起送出嗎？`
+      );
+      if (!ok) return;
     }
 
     setBusyId(job.id);
@@ -466,11 +540,19 @@ export default function SocialDraftsPage() {
       const r = await fetch(`/api/social/publish/${job.id}/approve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scheduled_for: when.toISOString() }),
+        body: JSON.stringify(
+          isReply ? {} : { scheduled_for: when.toISOString() }
+        ),
       });
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || '核准失敗');
-      alert(`✓ 已核准 #${job.id}，將於 ${formatTime(when.toISOString())} 發布`);
+      const n = Number(data.approvedReplies || 0);
+      alert(
+        isReply
+          ? `✓ 已核准自回覆 #${job.id}`
+          : `✓ 已核准 #${job.id}，將於 ${formatTime(when.toISOString())} 發布` +
+              (n > 0 ? `（含 ${n} 則自回覆）` : '')
+      );
       await load();
     } catch (e: any) {
       setError(e.message || '核准失敗');
@@ -593,7 +675,7 @@ export default function SocialDraftsPage() {
           </div>
         ) : (
           <ul className="space-y-4">
-            {filtered.map((job) => {
+            {ordered.map((job) => {
               const busy = busyId === job.id;
               const uploading = uploadingId === job.id;
               const e = edits[job.id];
@@ -610,7 +692,11 @@ export default function SocialDraftsPage() {
               return (
                 <li
                   key={job.id}
-                  className="rounded-lg border border-gray-200 bg-white p-5 shadow-sm"
+                  className={`rounded-lg border p-5 shadow-sm ${
+                    job.reply_to_job_id
+                      ? 'border-l-4 border-l-purple-400 border-gray-200 bg-white'
+                      : 'border-gray-200 bg-white'
+                  }`}
                 >
                   <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
                     <span className="rounded bg-gray-900 px-2 py-1 font-medium text-white">
@@ -623,11 +709,29 @@ export default function SocialDraftsPage() {
                       className={
                         job.content_type === 'culture'
                           ? 'rounded bg-emerald-100 px-2 py-1 font-medium text-emerald-800'
-                          : 'rounded bg-amber-100 px-2 py-1 font-medium text-amber-800'
+                          : job.content_type === 'reply'
+                            ? 'rounded bg-purple-100 px-2 py-1 font-medium text-purple-800'
+                            : 'rounded bg-amber-100 px-2 py-1 font-medium text-amber-800'
                       }
                     >
-                      {CONTENT_LABEL[job.content_type] ?? job.content_type}
+                      {job.content_type === 'reply'
+                        ? '自回覆'
+                        : CONTENT_LABEL[job.content_type] ?? job.content_type}
                     </span>
+                    {/* ⭐ 2026-12-27：自回覆的歸屬與時機 */}
+                    {job.reply_to_job_id && (
+                      <span
+                        className="rounded bg-purple-50 px-2 py-1 font-medium text-purple-700"
+                        title={`回覆 #${job.reply_to_job_id}`}
+                      >
+                        ↩ 回覆 #{job.reply_to_job_id} ·{' '}
+                        {job.reply_after_seconds === 0
+                          ? '發文後立刻'
+                          : `發文後 ${Math.round(
+                              (job.reply_after_seconds ?? 0) / 60
+                            )} 分鐘`}
+                      </span>
+                    )}
                     <span className="rounded bg-gray-100 px-2 py-1 text-gray-700">
                       {job.status}
                     </span>
@@ -936,17 +1040,30 @@ export default function SocialDraftsPage() {
                   />
 
                   <div className="flex flex-wrap items-end gap-3 border-t border-gray-100 pt-4">
-                    <label className="flex flex-col text-xs text-gray-600">
-                      排定發布時間
-                      <input
-                        type="datetime-local"
-                        value={schedules[job.id] ?? ''}
-                        onChange={(ev) =>
-                          setSchedules((s) => ({ ...s, [job.id]: ev.target.value }))
-                        }
-                        className="mt-1 rounded border border-gray-300 px-2 py-1.5 text-sm text-gray-900"
-                      />
-                    </label>
+                    {/* ⭐ 2026-12-27：自回覆不排時間（由主貼發布時間 + 延遲決定） */}
+                    {job.reply_to_job_id ? (
+                      <p className="text-xs text-gray-500">
+                        ⏱ 送出時間自動決定：主貼 #{job.reply_to_job_id}{' '}
+                        發布後
+                        {job.reply_after_seconds === 0
+                          ? '立刻'
+                          : ` ${Math.round(
+                              (job.reply_after_seconds ?? 0) / 60
+                            )} 分鐘`}
+                      </p>
+                    ) : (
+                      <label className="flex flex-col text-xs text-gray-600">
+                        排定發布時間
+                        <input
+                          type="datetime-local"
+                          value={schedules[job.id] ?? ''}
+                          onChange={(ev) =>
+                            setSchedules((s) => ({ ...s, [job.id]: ev.target.value }))
+                          }
+                          className="mt-1 rounded border border-gray-300 px-2 py-1.5 text-sm text-gray-900"
+                        />
+                      </label>
+                    )}
 
                     <button
                       onClick={() => saveEdit(job)}

@@ -1,23 +1,34 @@
 /**
  * Threads 回覆鏈（自回串加速）
  *
- * ⭐ 2026-12-26：實作爆款策略的「發布後 90 秒自回串」+「30 分鐘後再回一則」。
+ * ⭐ 2026-12-27：Isaac 重新定調回覆策略。
  *
- * 策略來源（2026-12-25 研究，workspace/threads-viral-playbook.md）：
- *   - §2.3 自回串：發文後 **90 秒內**自己回一則，是最乾淨的加速手段
- *         （理由：增加停留時間 + 讓系統判定該內容正在引發深度討論）
- *   - §6 實戰節奏：發文後前 30 分鐘守著回留言，每則都回
- *   - §2.2 留言權重最高（Repost > 引用 > 留言 > 按讚），且留言要 > 8 字才有意義
+ *   「在發文後同時馬上貼第一個回覆，在設定時 15 分鐘發第二個不同內容的回覆，
+ *     後續不用再發新的」
  *
- * Isaac 的要求：
- *   1. 回覆內容以**文青風**的敘說方式
- *   2. 第一句用**問句**鉤住觀眾
- *   3. 全文**第一人稱**
+ * → 兩則就好，不要無限回覆：
+ *   1. **立刻**：主貼發布後馬上自回一則（不再等 90 秒）
+ *   2. **15 分鐘後**：再回一則**不同內容**的
+ *   3. 之後不再發新的回覆
+ *
+ * ⚠️ 關於「90 秒」的真相（2026-12-27 實測）
+ * ------------------------------------------
+ * 原本排程是「90 秒自回串」，但實際上做不到 90 秒：
+ *   - 回覆 job 的「該發時間」= 主貼 published_at + reply_after_seconds
+ *   - dispatcher 是 **cron 每 15 分鐘跑一次**
+ *   - → 主貼 12:00 發布 → 12:15 的 dispatcher 才撈得到 → 實際延遲 15 分鐘
+ *   - 而且下一輪可能更晚（cron 與發布時間不對齊）
+ *
+ * → 所以「馬上」不能靠 cron 輪詢，必須靠 **dispatcher 內部主貼發布後
+ *   直接接著發回覆**（見 dispatcher.ts 的 publishReplyChain）。
+ *   這才是真正的「馬上」（同一個 process 裡，主貼 publish 回傳後接著送回覆）。
+ *
+ * Isaac 的補充：「90 秒是最多 90 秒，所以可以比較少」
+ * → 那就**不要**用 90 秒這個時間軸，**直接馬上發**（0 秒 = 緊接著主貼）。
  *
  * ⚠️ 安全閘門（沿用既有紅線）：
  *   - 這裡只建立 **draft**（status='draft'），一律要人工核准
  *   - 回覆 job 的 scheduled_for 設為 NULL → 不會被一般排程誤發
- *     （真正的「該發時間」由 claimDue 用「主貼 published_at + delay」算）
  *   - 主貼沒發布 → 回覆不會被取件（claimDue 的 EXISTS 條件）
  */
 
@@ -27,22 +38,29 @@ import { buildReplyText, type ReplyRole } from '@/lib/social/reply-copy';
 /**
  * 回覆的延遲設定。
  *
- * 90 秒 = playbook §2.3 的自回串（串深度翻倍）
- * 30 分鐘 = playbook §6「前 30 分鐘守著回留言」的節奏
+ * ⭐ 2026-12-27：改為「立刻 + 15 分鐘」，且只有這兩則。
+ *
+ * afterSeconds = 0    → 立刻（主貼發布後同一個 dispatcher 批次直接接著發）
+ * afterSeconds = 900  → 15 分鐘後（cron 下一輪撈得到）
+ *
+ * ⚠️ 900 秒的延遲**必須 ≥ 15 分鐘**，不然 cron 每 15 分鐘跑一次會讓它
+ *    在 15 分鐘內被撈走 → 變成「隨時」而不是「15 分鐘後」。
+ *    實際上 900 秒 + cron 15 分鐘 → 最晚 30 分鐘後發（最壞情況）。
  */
 export const REPLY_CHAIN_PLAN = [
   {
-    /** 相對主貼發布的延遲（秒） */
-    afterSeconds: 90,
+    /** 相對主貼發布的延遲（秒）→ 0 = 立刻接著發 */
+    afterSeconds: 0,
     /** 文案角色 → 決定用哪組模板 */
     role: 'supplement' as ReplyRole,
     /** 這一則在做什麼（記錄用） */
-    purpose: '發布後 90 秒自回串：補充主文沒說完的那一段',
+    purpose: '發布後立刻自回一則：補充主文沒說完的那一段',
   },
   {
-    afterSeconds: 1800,
+    /** 15 分鐘後 */
+    afterSeconds: 900,
     role: 'reflect' as ReplyRole,
-    purpose: '發布後 30 分鐘：換個角度重述，留一個可接的點',
+    purpose: '發布後 15 分鐘：換個角度重述，留一個可接的點',
   },
 ] as const;
 
@@ -72,9 +90,12 @@ export async function createReplyJob(
   const job = await createDraft({
     platform: base.platform,
     target_account_id: base.target_account_id,
-    media_path: base.media_path ?? null,
-    media_url: base.media_url ?? null,
-    // ⚠️ 回覆不帶圖（Threads 回覆可純文字；playbook 也說「不需配圖」）
+    // ⚠️ 回覆是**純文字** → 不帶任何媒體。
+    //    原本沿用主貼的 media_url/media_path → 回覆被發成「帶圖貼文」，
+    //    這正是 2026-12-27 #3969/#3970 實測失敗（驗證抓到別篇內容）的根因之一。
+    //    → 回覆一律不帶媒體（media_path / media_url / media_urls 全空）。
+    media_path: null,
+    media_url: null,
     media_urls: null,
     qr_code_url: null,
     content_type: 'reply',

@@ -32,6 +32,8 @@
 
 import { readFileSync, existsSync } from 'node:fs';
 import { createDraft, ensurePublishTable, listJobs } from '@/lib/social/queue';
+// ⭐ 2026-12-27：每則主貼都要帶自回覆鏈（發文後立刻 + 15 分鐘）
+import { createReplyChain } from '@/lib/social/reply-chain';
 import { pool } from '@/lib/db';
 import { truncateToChars } from '@/lib/social/text-length';
 
@@ -357,6 +359,33 @@ async function main() {
             scheduled_for: when.toISOString(),
             truncated,
           });
+
+          // ⭐ 2026-12-27：建立自回覆鏈（發文後立刻 + 15 分鐘）
+          //
+          // Isaac：「在發文後同時馬上貼第一個回覆，在設定時 15 分鐘發第二個
+          //       不同內容的回覆，後續不用再發新的」
+          // → 這是**所有**主貼的預設行為，不是可選項 → 不看 reply_planned。
+          //
+          // ⚠️ 回覆一律是 draft（要人工核准）；核准主貼時會連帶核准（見 queue.ts
+          //    的 approveWithReplies）→ Isaac 不用另外按兩次。
+          const replies = await createReplyChain(job.id, text, {
+            platform,
+            target_account_id: targetId,
+            media_url: item.media_url ?? item.mediaUrl ?? null,
+            media_path: item.media_path ?? item.mediaPath ?? null,
+          });
+          for (const r of replies) {
+            created.push({
+              id: r.jobId,
+              platform,
+              item: `${item.id}#reply${r.afterSeconds}s`,
+              day: dayKey,
+              scheduled_for: `主貼發布後 ${
+                r.afterSeconds === 0 ? '立刻' : `${r.afterSeconds / 60} 分鐘`
+              }`,
+              truncated: false,
+            });
+          }
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
           if (e instanceof Error && e.name === 'DuplicateContentError') {

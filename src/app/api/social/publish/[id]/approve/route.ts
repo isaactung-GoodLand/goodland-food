@@ -10,7 +10,7 @@
  */
 
 import { NextRequest } from 'next/server';
-import { approve, getJob, validateForApproval } from '@/lib/social/queue';
+import { approveWithReplies, getJob, validateForApproval } from '@/lib/social/queue';
 import { isAdminAuthorized } from '@/lib/social/publish-auth';
 
 export const runtime = 'nodejs';
@@ -62,8 +62,14 @@ export async function POST(
       return Response.json({ error: check.reason }, { status: 409 });
     }
 
-    const updated = await approve(id, scheduledFor);
-    return Response.json({ ok: true, job: updated });
+    const updated = await approveWithReplies(id, scheduledFor);
+    return Response.json({
+      ok: true,
+      job: updated.job,
+      // ⭐ 2026-12-27：連帶核准的自回覆數量（前端要顯示給 Isaac 看）
+      approvedReplies: updated.replyIds.length,
+      approvedReplyIds: updated.replyIds,
+    });
   } catch (e) {
     console.error(`[social/publish] approve ${id} 失敗: ${String(e)}`);
     return Response.json({ error: String(e) }, { status: 409 });

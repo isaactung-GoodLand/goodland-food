@@ -54,6 +54,7 @@ import { fetchRecentPosts } from './recent-posts';
 import { scrubToken } from '@/lib/social/graph';
 import {
   claimDue,
+  claimImmediateReplies,
   ensurePublishTable,
   getJob,
   markFailed,
@@ -489,6 +490,107 @@ async function callPublisher(
 }
 
 // ─────────────────────────────────────────────────────────────
+// ⭐ 2026-12-27：立刻回覆（主貼發布後馬上自回一則）
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 主貼發布成功後，**立刻**接著發「馬上那則回覆」。
+ *
+ * 為什麼要有這個函式
+ * ------------------
+ * Isaac：「在發文後同時馬上貼第一個回覆」
+ *
+ * 靠 cron 輪詢不可能「馬上」：dispatcher 是 cron 每 15 分鐘跑一次，
+ * 主貼發布後回覆要等**下一輪** → 實際延遲 15～30 分鐘。
+ *
+ * → 所以這裡在**同一個 process 裡**，主貼 publish 回傳後直接接著送回覆。
+ *    這才是真正的「馬上」（秒級，不是分鐘級）。
+ *
+ * ⚠️ 只取 afterSeconds = 0 的那一則；15 分鐘那則走正常排程（claimDue）。
+ *
+ * ⚠️ 安全閘門：只取 status='approved' 的 → 仍然要人工核准過才會發。
+ *
+ * ⚠️ 回覆失敗**不影響主貼**（主貼已經發出去了）→ 只記錄成 needs_review。
+ */
+async function publishImmediateReplies(
+  parentJobId: number,
+  platform: SocialPlatform,
+  accountId: string,
+  token: string,
+  summary: DispatchSummary
+): Promise<void> {
+  let replies: PublishJob[];
+  try {
+    replies = await claimImmediateReplies(parentJobId);
+  } catch (e) {
+    console.error(
+      `[social/dispatch] 取立刻回覆失敗（主貼 ${parentJobId}）: ${toErrorString(e)}`
+    );
+    return;
+  }
+  if (replies.length === 0) return;
+
+  for (const reply of replies) {
+    summary.claimed += 1;
+    try {
+      const outcome = await callPublisher(reply, accountId, token);
+
+      if (outcome.ok) {
+        await markPublished(reply.id, outcome.contentId, outcome.permalink);
+        summary.published += 1;
+        summary.results.push({
+          id: reply.id,
+          platform: reply.platform,
+          ok: true,
+          contentId: outcome.contentId,
+          error: null,
+        });
+        continue;
+      }
+
+      const message = scrubToken(
+        outcome.error || '回覆發布失敗（未提供原因）',
+        token
+      );
+      await markFailed(reply.id, message, !!outcome.retryable);
+      summary.failed += 1;
+      if (!outcome.retryable) summary.needsReview += 1;
+      summary.results.push({
+        id: reply.id,
+        platform: reply.platform,
+        ok: false,
+        contentId: null,
+        error: message,
+      });
+    } catch (e) {
+      const message = scrubToken(
+        toErrorString(e),
+        resolveToken(reply.platform)
+      );
+      try {
+        await markFailed(reply.id, message, false);
+      } catch (inner) {
+        console.error(
+          `[social/dispatch] 記錄回覆 job ${reply.id} 失敗狀態時又出錯: ${toErrorString(inner)}`
+        );
+      }
+      summary.failed += 1;
+      summary.needsReview += 1;
+      summary.results.push({
+        id: reply.id,
+        platform: reply.platform,
+        ok: false,
+        contentId: null,
+        error: message,
+      });
+    }
+  }
+
+  // ⚠️ 參數 platform 目前只在簽名裡保留（未使用 → TS 允許，但要留著說明意圖）
+  void platform;
+}
+
+// ─────────────────────────────────────────────────────────────
 // 主流程
 // ─────────────────────────────────────────────────────────────
 
@@ -780,6 +882,8 @@ export async function dispatchPublishes(
             contentId: outcome.contentId,
             error: null,
           });
+          // ⭐ 2026-12-27：主貼發布成功 → 立刻接著發「馬上那則回覆」
+          await publishImmediateReplies(job.id, job.platform, accountId as string, token, summary);
           continue;
         }
 
@@ -792,6 +896,8 @@ export async function dispatchPublishes(
           contentId: outcome.contentId,
           error: null,
         });
+        // ⭐ 2026-12-27：主貼發布成功 → 立刻接著發「馬上那則回覆」（FB/IG 走這條）
+        await publishImmediateReplies(job.id, job.platform, accountId as string, token, summary);
         continue;
       }
 

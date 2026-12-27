@@ -449,6 +449,49 @@ export async function approve(
 }
 
 /**
+ * ⭐ 2026-12-27：核准一則主貼時，**連帶核准它的回覆鏈**。
+ *
+ * 為什麼需要
+ * ----------
+ * Isaac：「在發文後同時馬上貼第一個回覆，在設定時 15 分鐘發第二個不同內容的回覆」
+ * → 回覆是「發文後的固定動作」，不是要他另外裁決的內容。
+ *
+ * 但原本回覆鏈建出來就是 `draft` → 主貼核准了、回覆還躺在 draft
+ * → dispatcher 的 claimDue 只取 `approved` → 回覆永遠不會發。
+ * → Isaac 每次都要在審核台另外按兩次「核准」才會有回覆。
+ *
+ * → 改成：**核准主貼 = 同時核准它的回覆鏈**。
+ *
+ * ⚠️ 透明性：回覆文案在審核台是**看得到、也編輯得到**的（草稿一併顯示），
+ *    Isaac 看到的「核准」按鈕旁會寫明「含 N 則自回覆」。
+ *    → 人工裁決仍然成立，只是裁決範圍包含它的自回串。
+ *
+ * ⚠️ 只帶「主貼自己的」回覆鏈（reply_to_job_id = 這筆），
+ *    不會連帶核准別的主貼的回覆。
+ *
+ * @returns 被連帶核准的回覆 job id 陣列
+ */
+export async function approveWithReplies(
+  id: number,
+  scheduledFor?: Date | null
+): Promise<{ job: PublishJob; replyIds: number[] }> {
+  const job = await approve(id, scheduledFor);
+
+  const { rows } = await pool.query(
+    `UPDATE social_publish_jobs
+        SET status = 'approved', approved_at = NOW(), updated_at = NOW(),
+            last_error = NULL
+      WHERE reply_to_job_id = $1
+        AND status = 'draft'
+      RETURNING id`,
+    [id]
+  );
+  const replyIds = rows.map((r) => Number(r.id));
+
+  return { job, replyIds };
+}
+
+/**
  * ⭐ 2026-12-26：改排定時間（不重新核准）。
  *
  * 為什麼需要：
@@ -840,6 +883,10 @@ export async function claimDue(
     // ⚠️ 關鍵：reply_after_seconds 一定要寫成 `j.reply_after_seconds`。
     //    不加前綴時 Postgres 會把它解析成**內層**表的欄位
     //    （parent 的 reply_after_seconds 是 NULL）→ 整個條件變 NULL → 永遠不成立。
+    //
+    // ⭐ 2026-12-27：主貼是「立刻回覆」的情況（reply_after_seconds = 0）
+    //    → 它根本不會出現在這裡：claimImmediateReplies() 在主貼發布後直接取走。
+    //    這裡只處理「15 分鐘後那則」。
     `
       j.reply_after_seconds IS NULL
       OR (
@@ -903,6 +950,39 @@ export async function claimDue(
         )
       RETURNING ${JOB_COLUMNS}`,
     [capped, ...params]
+  );
+  return rows.map((r) => normalizeJob(r));
+}
+
+/**
+ * ⭐ 2026-12-27：取走「立刻要發的回覆」。
+ *
+ * 為什麼需要另一個 claim 函式
+ * --------------------------
+ * `claimDue()` 是在**同一個 SQL 查詢**裡篩出主貼與回覆的，而回覆的条件是
+ * 「主貼已經 published 且 published_at + delay <= NOW()」。
+ * → 同一批次裡，主貼這時還是 'approved'（還沒發）→ 回覆選不到。
+ * → 回覆只能等**下一輪** dispatcher（cron 每 15 分鐘）→ 「馬上」變成 15 分鐘。
+ *
+ * → 所以「立刻」的那則回覆改由 dispatcher 在**主貼發布成功之後**直接取件並發出，
+ *    同一個 process 裡接著送 → 真的馬上。
+ *
+ * 只取 afterSeconds = 0 的那一則（15 分鐘那則走正常排程）。
+ */
+export async function claimImmediateReplies(
+  parentJobId: number
+): Promise<PublishJob[]> {
+  await ensurePublishTable();
+
+  const { rows } = await pool.query(
+    `UPDATE social_publish_jobs
+        SET status = 'publishing', attempts = attempts + 1, updated_at = NOW()
+      WHERE status = 'approved'
+        AND attempts < max_attempts
+        AND reply_to_job_id = $1
+        AND reply_after_seconds = 0
+      RETURNING ${JOB_COLUMNS}`,
+    [parentJobId]
   );
   return rows.map((r) => normalizeJob(r));
 }
