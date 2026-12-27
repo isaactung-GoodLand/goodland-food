@@ -94,6 +94,8 @@ export async function GET(request: NextRequest) {
       qr_code_url: j.qr_code_url ?? null,
       /** ⭐ 'culture' | 'product' */
       content_type: j.content_type ?? 'product',
+      /** ⭐ 2026-12-27：內容群組 id（同一則內容的三平台共用 → 審核台合成一張卡片） */
+      content_group_id: j.content_group_id ?? null,
       status: j.status,
       scheduled_for: j.scheduled_for,
       created_at: j.created_at,

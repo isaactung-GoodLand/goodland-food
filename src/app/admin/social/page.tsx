@@ -47,6 +47,13 @@ interface DraftJob {
   reply_after_seconds: number | null;
   /** ⭐ 2026-12-27：回覆角色（supplement / reflect） */
   reply_style: string | null;
+  /**
+   * ⭐ 2026-12-27：內容群組 id。
+   *
+   * 同一則內容發三平台 → 三筆 job 共用同一個 group id
+   * → 審核台合成**一張卡片**，平台用勾選框選擇，一次核准。
+   */
+  content_group_id: string | null;
 }
 
 /** 每張草稿的編輯狀態（未儲存）。 */
@@ -74,6 +81,21 @@ const PLATFORM_LABEL: Record<string, string> = {
 const CONTENT_LABEL: Record<string, string> = {
   culture: '文化篇',
   product: '產品篇',
+};
+
+/**
+ * ⭐ 2026-12-27：各平台限制（前端用；後端有同一份 platform-constraints.ts）。
+ *
+ * ⚠️ 兩邊要一致 —— 後端是權威，前端這份只用於**預先顯示**限制與擋下明顯違規。
+ *    Threads 的 500 是實測值（code points），不是官方文件的 bytes。
+ */
+const PLATFORM_LIMIT: Record<
+  'threads' | 'facebook' | 'instagram',
+  { maxChars: number; maxImages: number; requiresMedia: boolean }
+> = {
+  threads: { maxChars: 500, maxImages: 20, requiresMedia: false },
+  facebook: { maxChars: 2200, maxImages: 10, requiresMedia: false },
+  instagram: { maxChars: 2200, maxImages: 20, requiresMedia: true },
 };
 
 type Filter =
@@ -197,6 +219,31 @@ export default function SocialDraftsPage() {
   const [uploadingId, setUploadingId] = useState<number | null>(null);
   const fileInputs = useRef<Record<number, HTMLInputElement | null>>({});
 
+  /**
+   * ⭐ 2026-12-27：群組的平台勾選狀態。
+   *
+   * key = content_group_id，value = 勾選的平台集合
+   * → 同一則內容的三平台，勾哪些就發哪些 → 一次核准。
+   */
+  const [groupSelection, setGroupSelection] = useState<
+    Record<string, string[]>
+  >({});
+  /** 正在群組核准的群組 id */
+  const [busyGroup, setBusyGroup] = useState<string | null>(null);
+  /** 素材庫（已上傳的圖片） */
+  const [assets, setAssets] = useState<
+    Array<{
+      id: number;
+      filename: string;
+      url: string;
+      size_bytes: number;
+      /** 'library' = 素材庫（DB，runtime 可寫）/ 'static' = 靜態素材（public/threads/） */
+      source?: string;
+    }>
+  >([]);
+  /** 正在挑素材的草稿 id */
+  const [pickingAssetFor, setPickingAssetFor] = useState<number | null>(null);
+
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -228,6 +275,17 @@ export default function SocialDraftsPage() {
         };
       }
       setEdits(nextEdits);
+
+      // ⭐ 2026-12-27：初始化群組的平台勾選（預設全選該群組有的平台）
+      const sel: Record<string, string[]> = {};
+      for (const j of list) {
+        if (!j.content_group_id) continue;
+        if (!sel[j.content_group_id]) sel[j.content_group_id] = [];
+        if (!sel[j.content_group_id].includes(j.platform)) {
+          sel[j.content_group_id].push(j.platform);
+        }
+      }
+      setGroupSelection(sel);
     } catch (e: any) {
       setError(e.message || '載入失敗');
     } finally {
@@ -235,10 +293,21 @@ export default function SocialDraftsPage() {
     }
   }, []);
 
-  useEffect(() => {
-    load();
-  }, [load]);
-
+  /**
+   * ⭐ 2026-12-27：載入素材庫（已上傳的圖片）。
+   *
+   * Isaac：「上傳過的圖片可以對應就拿出來用」
+   * → 審核台可直接從素材庫挑圖當配圖，不用重新上傳。
+   */
+  const loadAssets = useCallback(async () => {
+    try {
+      const r = await fetch('/api/social/media/assets');
+      const data = await r.json();
+      if (r.ok && Array.isArray(data.assets)) setAssets(data.assets);
+    } catch {
+      // 素材庫載入失敗不影響主要流程
+    }
+  }, []);
   const filtered = useMemo(() => {
     switch (filter) {
       case 'culture':
@@ -261,6 +330,218 @@ export default function SocialDraftsPage() {
   }, [jobs, filter]);
 
   /**
+   * ⭐ 2026-12-27：把草稿分成「群組」與「單篇」。
+   *
+   * Isaac：「同一個內容不要出現兩次」
+   *   「能不能則貼文用在三個平台，如果可以請把三個平台做成勾選來選擇就好了，
+   *     不用同一個內容被核准三次」
+   *
+   * → 同一 content_group_id 的多筆 → 合成**一張卡片**（群組卡片）
+   * → 單筆（沒有群組 id 或只有一個平台）→ 一般卡片
+   *
+   * 回覆鏈（reply_to_job_id）→ 不併入群組卡片（它們是主貼的延伸）
+   */
+  const groups = useMemo(() => {
+    const byGroup = new Map<string, DraftJob[]>();
+    const singles: DraftJob[] = [];
+
+    for (const j of filtered) {
+      if (j.reply_to_job_id) {
+        // 回覆：歸到它的主貼群組（若主貼有群組）或當單篇
+        const parent = filtered.find((x) => x.id === j.reply_to_job_id);
+        const gid = parent?.content_group_id;
+        if (gid) {
+          const list = byGroup.get(gid) ?? [];
+          list.push(j);
+          byGroup.set(gid, list);
+        } else {
+          singles.push(j);
+        }
+        continue;
+      }
+      if (j.content_group_id) {
+        const list = byGroup.get(j.content_group_id) ?? [];
+        list.push(j);
+        byGroup.set(j.content_group_id, list);
+      } else {
+        singles.push(j);
+      }
+    }
+
+    // 群組內：主貼在前、回覆在後；平台順序 threads → facebook → instagram
+    const PLATFORM_ORDER = ['threads', 'facebook', 'instagram'];
+    const groupList = Array.from(byGroup.entries()).map(([gid, list]) => {
+      const sorted = [...list].sort((a, b) => {
+        const aReply = a.reply_to_job_id ? 1 : 0;
+        const bReply = b.reply_to_job_id ? 1 : 0;
+        if (aReply !== bReply) return aReply - bReply;
+        return (
+          PLATFORM_ORDER.indexOf(a.platform) - PLATFORM_ORDER.indexOf(b.platform) ||
+          a.id - b.id
+        );
+      });
+      return {
+        groupId: gid,
+        jobs: sorted,
+        platforms: sorted.filter((j) => !j.reply_to_job_id).map((j) => j.platform),
+      };
+    });
+
+    return { groupList, singles };
+  }, [filtered]);
+
+  /**
+   * ⭐ 2026-12-27：群組的「最大公因數」限制檢查（前端預先檢查）。
+   *
+   * Isaac：「要注意不同平台的限制，比如字數，媒體等等的」
+   *   「以最大公因數來建立」
+   *
+   * → 勾選的平台交集：字數取最小、圖片上限取最小、勾 IG 就需要媒體。
+   */
+
+
+  const groupConstraint = useMemo(() => {
+    const out: Record<
+      string,
+      {
+        maxChars: number;
+        chars: number;
+        maxImages: number;
+        images: number;
+        needsMedia: boolean;
+        ok: boolean;
+        reason: string | null;
+      }
+    > = {};
+
+    for (const g of groups.groupList) {
+      const selected = groupSelection[g.groupId] ?? [];
+      const members = g.jobs.filter(
+        (j) => !j.reply_to_job_id && selected.includes(j.platform)
+      );
+      if (members.length === 0) continue;
+
+      const limits = members.map((j) => PLATFORM_LIMIT[j.platform]);
+      const maxChars = Math.min(...limits.map((l) => l.maxChars));
+      const maxImages = Math.min(...limits.map((l) => l.maxImages));
+      const needsMedia = limits.some((l) => l.requiresMedia);
+
+      // 用群組內最長的文案、最多的媒體來檢查（三平台文案可能不同）
+      const chars = Math.max(
+        ...members.map((j) => charLen(displayCaption(j.caption)))
+      );
+      const images = Math.max(
+        ...members.map(
+          (j) => edits[j.id]?.images.length ?? j.media_urls.length ?? 0
+        )
+      );
+
+      let reason: string | null = null;
+      if (chars > maxChars) {
+        reason = `文字 ${chars} 字，超過共同上限 ${maxChars} 字`;
+      } else if (images > maxImages) {
+        reason = `媒體 ${images} 個，超過共同上限 ${maxImages} 個`;
+      } else if (needsMedia && images === 0) {
+        reason = '勾選的平台需要媒體，但目前沒有配圖';
+      }
+
+      out[g.groupId] = {
+        maxChars,
+        chars,
+        maxImages,
+        images,
+        needsMedia,
+        ok: reason === null,
+        reason,
+      };
+    }
+
+    return out;
+  }, [groups.groupList, groupSelection, edits]);
+
+  /** ⭐ 2026-12-27：切換群組裡某個平台的勾選 */
+  const toggleGroupPlatform = (groupId: string, platform: string) => {
+    setGroupSelection((prev) => {
+      const cur = prev[groupId] ?? [];
+      const next = cur.includes(platform)
+        ? cur.filter((p) => p !== platform)
+        : [...cur, platform];
+      return { ...prev, [groupId]: next };
+    });
+  };
+
+  /**
+   * ⭐ 2026-12-27：一次核准整個群組（勾選的平台）。
+   *
+   * → 走 /api/social/publish/group/<id>/approve
+   * → 後端會套用「最大公因數」限制檢查 + 每個 job 的 validateForApproval
+   */
+  const approveGroup = async (
+    groupId: string,
+    platforms: string[],
+    scheduledForIso: string
+  ) => {
+    setBusyGroup(groupId);
+    setError(null);
+    try {
+      const r = await fetch(
+        `/api/social/publish/group/${encodeURIComponent(groupId)}/approve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            platforms,
+            scheduled_for: scheduledForIso,
+          }),
+        }
+      );
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '群組核准失敗');
+      const failed = (data.results || []).filter((x: any) => !x.ok);
+      alert(
+        failed.length > 0
+          ? `⚠️ 已核准 ${data.approved} 則，但有 ${failed.length} 則被擋：\n` +
+              failed
+                .map((f: any) => `#${f.id} ${f.platform}: ${f.reason}`)
+                .join('\n')
+          : `✓ 已核准 ${data.approved} 則（${platforms
+              .map((p) => PLATFORM_LABEL[p])
+              .join(' / ')}）` +
+              (data.approvedReplies > 0
+                ? `，含 ${data.approvedReplies} 則自回覆`
+                : '')
+      );
+      await load();
+    } catch (e: any) {
+      setError(e.message || '群組核准失敗');
+    } finally {
+      setBusyGroup(null);
+    }
+  };
+
+  /**
+   * ⭐ 2026-12-27：從素材庫挑一張圖當配圖。
+   *
+   * Isaac：「上傳過的圖片可以對應就拿出來用」
+   * → 套用到該草稿的配圖清單（取代或加入），然後按「儲存修改」寫進 DB。
+   */
+  const applyAsset = (jobId: number, url: string, mode: 'replace' | 'append') => {
+    setEdits((prev) => {
+      const cur = prev[jobId];
+      if (!cur) return prev;
+      const images = mode === 'replace' ? [url] : [...cur.images, url];
+      return { ...prev, [jobId]: { ...cur, images } };
+    });
+    setPickingAssetFor(null);
+  };
+
+  useEffect(() => {
+    load();
+    loadAssets();
+  }, [load, loadAssets]);
+
+
+  /**
    * ⭐ 2026-12-27：排序 —— 主貼在前，它的自回覆緊接著排在後面。
    *
    * 為什麼要排
@@ -275,7 +556,15 @@ export default function SocialDraftsPage() {
     const repliesByParent = new Map<number, DraftJob[]>();
     const parents: DraftJob[] = [];
 
+    // ⭐ 2026-12-27：群組內的 job 由「群組卡片」顯示 → 這裡要排除，
+    //    否則同一則內容會出現兩次（Isaac：「同一個內容不要出現兩次」）。
+    const inGroup = new Set<string>();
+    for (const g of groups.groupList) {
+      for (const j of g.jobs) inGroup.add(String(j.id));
+    }
+
     for (const j of filtered) {
+      if (inGroup.has(String(j.id))) continue;
       if (j.reply_to_job_id) {
         const list = repliesByParent.get(j.reply_to_job_id) ?? [];
         list.push(j);
@@ -307,7 +596,7 @@ export default function SocialDraftsPage() {
       }
     }
     return out;
-  }, [filtered]);
+  }, [filtered, groups.groupList]);
 
   const stats = useMemo(
     () => ({
@@ -675,6 +964,252 @@ export default function SocialDraftsPage() {
           </div>
         ) : (
           <ul className="space-y-4">
+            {/*
+             * ⭐ 2026-12-27：群組卡片（同一則內容的三平台合成一張 → 勾選、一次核准）
+             *
+             * Isaac：「同一個內容不要出現兩次」
+             *       「三個平台做成勾選來選擇就好了，不用同一個內容被核准三次」
+             */}
+            {groups.groupList.map((g) => {
+              const constraint = groupConstraint[g.groupId];
+              const selected = groupSelection[g.groupId] ?? [];
+              const gBusy = busyGroup === g.groupId;
+              const mainJobs = g.jobs.filter((j) => !j.reply_to_job_id);
+              const replyJobs = g.jobs.filter((j) => j.reply_to_job_id);
+              // 群組的排定時間：用第一個主貼的
+              const gJob = mainJobs[0] ?? g.jobs[0];
+              const gRaw = schedules[gJob?.id] ?? '';
+              const gWhen = new Date(gRaw);
+              const gInvalid =
+                !gRaw || Number.isNaN(gWhen.getTime()) || gWhen.getTime() < Date.now();
+              // 群組內有未儲存修改 → 不能核准
+              const gDirty = g.jobs.some((j) => isDirty(j));
+
+              return (
+                <li
+                  key={g.groupId}
+                  className="rounded-lg border-2 border-indigo-200 bg-white p-5 shadow-sm"
+                >
+                  {/* ── 群組標頭 ── */}
+                  <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+                    <span className="rounded bg-indigo-600 px-2 py-1 font-medium text-white">
+                      三平台
+                    </span>
+                    <span className="rounded bg-gray-900 px-2 py-1 font-medium text-white">
+                      {mainJobs.map((j) => `#${j.id}`).join(' · ')}
+                    </span>
+                    <span
+                      className={
+                        gJob?.content_type === 'culture'
+                          ? 'rounded bg-emerald-100 px-2 py-1 font-medium text-emerald-800'
+                          : 'rounded bg-amber-100 px-2 py-1 font-medium text-amber-800'
+                      }
+                    >
+                      {gJob?.content_type === 'culture' ? '文化篇' : '產品篇'}
+                    </span>
+                    <span className="text-gray-500">
+                      建立於 {formatTime(gJob?.created_at)}
+                    </span>
+                  </div>
+
+                  {/* ── 平台勾選（最大公因數限制） ── */}
+                  <div className="mb-4 rounded border border-indigo-100 bg-indigo-50/50 p-3">
+                    <div className="mb-2 text-xs font-medium text-gray-700">
+                      要發到哪些平台？（勾選後一次核准，不用一個一個按）
+                    </div>
+                    <div className="flex flex-wrap gap-3">
+                      {g.platforms.map((p) => {
+                        const lim = PLATFORM_LIMIT[p];
+                        const job = mainJobs.find((j) => j.platform === p);
+                        const checked = selected.includes(p);
+                        const alreadyApproved = job?.status === 'approved';
+                        return (
+                          <label
+                            key={p}
+                            className={`flex cursor-pointer items-center gap-2 rounded border px-3 py-1.5 text-sm ${
+                              checked
+                                ? 'border-indigo-400 bg-white text-indigo-900'
+                                : 'border-gray-200 bg-gray-50 text-gray-500'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={alreadyApproved}
+                              onChange={() => toggleGroupPlatform(g.groupId, p)}
+                              className="h-4 w-4 rounded border-gray-300"
+                            />
+                            <span className="font-medium">
+                              {PLATFORM_LABEL[p] ?? p}
+                            </span>
+                            <span className="text-[11px] text-gray-500">
+                              ≤{lim.maxChars}字 / ≤{lim.maxImages}圖
+                              {lim.requiresMedia ? ' · 需媒體' : ''}
+                            </span>
+                            {alreadyApproved && (
+                              <span className="rounded bg-green-100 px-1 text-[10px] font-medium text-green-700">
+                                已核准
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+
+                    {/* ── 共同限制檢查結果 ── */}
+                    {constraint && (
+                      <div
+                        className={`mt-2 rounded px-2 py-1.5 text-xs ${
+                          constraint.ok
+                            ? 'bg-green-50 text-green-700'
+                            : 'bg-red-50 text-red-700'
+                        }`}
+                      >
+                        {constraint.ok ? (
+                          <>
+                            ✓ 符合共同限制：文字 {constraint.chars}/
+                            {constraint.maxChars} 字 · 媒體 {constraint.images}/
+                            {constraint.maxImages} 個
+                            {constraint.needsMedia ? ' · 需媒體 ✓' : ''}
+                          </>
+                        ) : (
+                          <>✗ {constraint.reason}（無法核准整組）</>
+                        )}
+                      </div>
+                    )}
+
+                    {/* ── 排定時間 + 核准 ── */}
+                    <div className="mt-3 flex flex-wrap items-end gap-3">
+                      <label className="flex flex-col text-xs text-gray-600">
+                        排定發布時間（三平台同一時間）
+                        <input
+                          type="datetime-local"
+                          value={gRaw}
+                          onChange={(ev) =>
+                            setSchedules((s) => ({
+                              ...s,
+                              [gJob.id]: ev.target.value,
+                            }))
+                          }
+                          className="mt-1 rounded border border-gray-300 px-2 py-1.5 text-sm text-gray-900"
+                        />
+                      </label>
+                      <button
+                        onClick={() =>
+                          approveGroup(
+                            g.groupId,
+                            selected,
+                            new Date(gRaw).toISOString()
+                          )
+                        }
+                        disabled={
+                          gBusy ||
+                          gInvalid ||
+                          gDirty ||
+                          selected.length === 0 ||
+                          (constraint && !constraint.ok)
+                        }
+                        className="rounded bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+                      >
+                        {gBusy
+                          ? '核准中…'
+                          : `✓ 一次核准 ${selected.length} 個平台`}
+                      </button>
+                      {gDirty && (
+                        <span className="rounded bg-orange-100 px-2 py-1 text-xs font-medium text-orange-800">
+                          有未儲存的修改 —— 請先按「儲存修改」
+                        </span>
+                      )}
+                      {gInvalid && (
+                        <span className="text-xs text-red-600">
+                          排定時間無效或早於當下
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* ── 各平台的文案（唯讀預覽，顯示字數） ── */}
+                  <div className="space-y-3">
+                    {mainJobs.map((j) => {
+                      const jc = charLen(displayCaption(j.caption));
+                      const jLimit = PLATFORM_LIMIT[j.platform];
+                      const jOver = jc > jLimit.maxChars;
+                      const jMedia = edits[j.id]?.images.length ?? j.media_urls.length;
+                      return (
+                        <div
+                          key={j.id}
+                          className="rounded border border-gray-200 bg-gray-50/60 p-3"
+                        >
+                          <div className="mb-1.5 flex flex-wrap items-center gap-2 text-xs">
+                            <span className="rounded bg-blue-100 px-2 py-0.5 font-medium text-blue-800">
+                              {PLATFORM_LABEL[j.platform] ?? j.platform}
+                            </span>
+                            <span className="font-mono text-gray-500">#{j.id}</span>
+                            <span
+                              className={
+                                jOver
+                                  ? 'font-semibold text-red-700'
+                                  : 'text-gray-500'
+                              }
+                            >
+                              {jc} / {jLimit.maxChars} 字元
+                              {jOver && ' ← 超出該平台上限'}
+                            </span>
+                            <span className="text-gray-500">
+                              媒體 {jMedia} 張
+                              {jMedia > jLimit.maxImages && ' ← 超出'}
+                              {jLimit.requiresMedia && jMedia === 0 && (
+                                <span className="font-semibold text-red-700">
+                                  {' '}
+                                  ← 需媒體
+                                </span>
+                              )}
+                            </span>
+                            <span className="rounded bg-gray-100 px-2 py-0.5 text-gray-700">
+                              {j.status}
+                            </span>
+                          </div>
+                          <p className="whitespace-pre-wrap text-sm text-gray-800">
+                            {displayCaption(j.caption)}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* ── 自回覆（回覆鏈） ── */}
+                  {replyJobs.length > 0 && (
+                    <div className="mt-3 space-y-2 border-t border-gray-100 pt-3">
+                      {replyJobs.map((j) => (
+                        <div
+                          key={j.id}
+                          className="rounded border-l-4 border-l-purple-300 bg-purple-50/40 p-2 text-xs"
+                        >
+                          <div className="mb-1 flex flex-wrap items-center gap-2">
+                            <span className="font-medium text-purple-800">
+                              ↩ 自回覆 #{j.id}
+                            </span>
+                            <span className="text-gray-500">
+                              {j.platform} ·{' '}
+                              {j.reply_after_seconds === 0
+                                ? '發文後立刻'
+                                : `發文後 ${Math.round(
+                                    (j.reply_after_seconds ?? 0) / 60
+                                  )} 分鐘`}
+                            </span>
+                          </div>
+                          <p className="whitespace-pre-wrap text-gray-700">
+                            {displayCaption(j.caption)}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+
+            {/* 單篇草稿（沒有群組的） */}
             {ordered.map((job) => {
               const busy = busyId === job.id;
               const uploading = uploadingId === job.id;
@@ -806,15 +1341,95 @@ export default function SocialDraftsPage() {
                           影片不當配圖（見下方影片區塊）
                         </span>
                       ) : (
-                        <button
-                          onClick={() => pickFile(job, { kind: 'carousel', index: -1 })}
-                          disabled={uploading}
-                          className="rounded border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
-                        >
-                          + 新增配圖
-                        </button>
+                        <div className="flex gap-2">
+                          <button
+                            onClick={() => pickFile(job, { kind: 'carousel', index: -1 })}
+                            disabled={uploading}
+                            className="rounded border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                          >
+                            + 新增配圖
+                          </button>
+                          {/*
+                           * ⭐ 2026-12-27 Isaac：「上傳過的圖片可以對應就拿出來用」
+                           * → 從素材庫（social_media_assets）挑既有圖片
+                           */}
+                          <button
+                            onClick={() =>
+                              setPickingAssetFor(
+                                pickingAssetFor === job.id ? null : job.id
+                              )
+                            }
+                            className="rounded border border-indigo-300 bg-indigo-50 px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+                          >
+                            🗂 從素材庫選
+                          </button>
+                        </div>
                       )}
                     </div>
+
+                    {/* ── 素材庫面板 ── */}
+                    {pickingAssetFor === job.id && (
+                      <div className="mb-3 rounded border border-indigo-200 bg-indigo-50/50 p-3">
+                        <div className="mb-2 flex items-center justify-between text-xs">
+                          <span className="font-medium text-indigo-900">
+                            素材庫（{assets.length} 張已上傳的圖片）
+                          </span>
+                          <button
+                            onClick={() => setPickingAssetFor(null)}
+                            className="rounded border border-gray-300 bg-white px-2 py-0.5 text-xs text-gray-600"
+                          >
+                            關閉
+                          </button>
+                        </div>
+                        {assets.length === 0 ? (
+                          <p className="text-xs text-gray-500">
+                            素材庫是空的 —— 先上傳圖片，或按「+ 新增配圖」上傳。
+                          </p>
+                        ) : (
+                          <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
+                            {assets.map((a) => (
+                              <div key={`${a.source}-${a.id}-${a.filename}`} className="group relative">
+                                <img
+                                  src={a.url}
+                                  alt={a.filename}
+                                  className="h-20 w-full rounded border border-gray-200 bg-white object-cover"
+                                />
+                                {a.source === 'static' && (
+                                  <span className="absolute left-1 top-1 rounded bg-black/60 px-1 text-[8px] text-white">
+                                    靜態
+                                  </span>
+                                )}
+                                <div className="mt-1 flex gap-1">
+                                  <button
+                                    onClick={() => applyAsset(job.id, a.url, 'replace')}
+                                    className="flex-1 rounded bg-indigo-600 px-1 py-0.5 text-[10px] font-medium text-white hover:bg-indigo-700"
+                                    title="取代全部配圖"
+                                  >
+                                    取代
+                                  </button>
+                                  <button
+                                    onClick={() => applyAsset(job.id, a.url, 'append')}
+                                    className="flex-1 rounded border border-indigo-300 bg-white px-1 py-0.5 text-[10px] font-medium text-indigo-700 hover:bg-indigo-50"
+                                    title="加到最後"
+                                  >
+                                    加圖
+                                  </button>
+                                </div>
+                                <p
+                                  className="mt-0.5 truncate text-[9px] text-gray-400"
+                                  title={a.filename}
+                                >
+                                  {a.filename}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        <p className="mt-2 text-[10px] text-gray-500">
+                          選好後記得按「儲存修改」才會寫進 DB。
+                        </p>
+                      </div>
+                    )}
 
                     {images.length === 0 && !qr && !e.video && (
                       <p className="rounded border border-dashed border-gray-300 p-4 text-center text-xs text-gray-500">

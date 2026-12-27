@@ -104,6 +104,63 @@ export interface CalendarSlot {
 }
 
 /**
+ * ⭐ 2026-12-27：為自回覆**推算**它的實際時間。
+ *
+ * 背景
+ * ----
+ * 自回覆的 `scheduled_for` 刻意是 NULL —— 因為它的時間不是「核准時排定的」，
+ * 而是「主貼**實際發布**之後 + 延遲」：
+ *   - 第一則：主貼發布後立刻（延遲 0 秒）
+ *   - 第二則：主貼發布後 15 分鐘（延遲 900 秒）
+ *
+ * → 所以行事曆要用主貼的時間（排定時間，未發布時；已發布時用 published_at）
+ *   加上延遲 → 推出回覆的時間，回覆才會出現在月曆上。
+ *
+ * ⚠️ 主貼還沒發布、也還沒排定 → 推不出來 → 回覆留在「尚未排定」以外
+ *    （既有的 unscheduled 篩選本來就排除 reply_to_job_id → 不會出現在未排程清單）。
+ */
+export function resolveReplyTimes(
+  items: CalendarItem[]
+): CalendarItem[] {
+  const byId = new Map<number, CalendarItem>();
+  for (const it of items) byId.set(it.id, it);
+
+  const out: CalendarItem[] = [];
+
+  for (const it of items) {
+    if (!it.reply_to_job_id) {
+      out.push(it);
+      continue;
+    }
+
+    const parent = byId.get(it.reply_to_job_id);
+    // 找不到主貼（被刪／被軟關閉）→ 維持原樣（沒有時間）
+    if (!parent) {
+      out.push(it);
+      continue;
+    }
+
+    // 主貼的基準時間：已發布用 published_at（真實發布時間），否則用排定時間
+    const base = parent.published_at ?? parent.scheduled_for;
+    if (!base) {
+      out.push(it);
+      continue;
+    }
+
+    const delayMs = (it.reply_after_seconds ?? 0) * 1000;
+    const when = new Date(new Date(base).getTime() + delayMs);
+
+    out.push({
+      ...it,
+      // 推算出的時間（回覆本身的 scheduled_for 維持 NULL）
+      scheduled_for: when.toISOString(),
+    });
+  }
+
+  return out;
+}
+
+/**
  * ⭐ 2026-12-27：依「日期 → 時段」分組（抽出成純函式以便測試）。
  *
  * ⚠️ 這裡踩過一個嚴重的坑：原本寫成
@@ -226,7 +283,10 @@ export default function SocialCalendarPage() {
    *
    * ⚠️ 邏輯在 buildSlotsByDay()（純函式，可測）→ 別在這裡重寫一份。
    */
-  const slotsByDay = useMemo(() => buildSlotsByDay(items), [items]);
+  const slotsByDay = useMemo(
+    () => buildSlotsByDay(resolveReplyTimes(items)),
+    [items]
+  );
 
   /** 這個月的格子（含前後補滿 6 週） */
   const cells = useMemo(() => {
@@ -303,7 +363,7 @@ export default function SocialCalendarPage() {
   const monthLabel = `${month.getFullYear()} 年 ${month.getMonth() + 1} 月`;
   const monthCount = useMemo(
     () =>
-      items.filter(
+      resolveReplyTimes(items).filter(
         (it) =>
           it.scheduled_for &&
           new Date(it.scheduled_for).getMonth() === month.getMonth() &&

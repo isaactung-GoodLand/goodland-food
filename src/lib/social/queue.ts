@@ -23,6 +23,8 @@ import {
   findExistingJobBySignature,
   shortSignature,
 } from './dedup';
+// ⭐ 2026-12-27：跨平台限制（字數、媒體…）的單一事實來源
+import { checkGroupConstraints } from './platform-constraints';
 
 export type PublishStatus =
   | 'draft'
@@ -106,6 +108,15 @@ export interface PublishJob {
   reply_style: string | null;
   /** ⭐ 2026-12-26：內容簽章（去重用） */
   content_signature?: string | null;
+  /**
+   * ⭐ 2026-12-27：內容群組 id。
+   *
+   * 同一則內容發多平台時，三筆 job 共用同一個值
+   * → 審核台合成一張卡片、三平台勾選、一次核准。
+   *
+   * NULL = 單一平台貼文（沒有群組概念）。
+   */
+  content_group_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -141,6 +152,13 @@ export interface CreateDraftInput {
   qr_code_url?: string | null;
   /** ⭐ 2026-12-26：'culture' | 'product' */
   content_type?: string | null;
+  /**
+   * ⭐ 2026-12-27：內容群組 id（同一則內容發多平台時共用）。
+   *
+   * 不給 → 自動用內容簽章當群組 id
+   * （同一則內容建三平台 → 三筆自然共用同一個群組 → 審核台合成一張卡片）。
+   */
+  content_group_id?: string | null;
   caption: string;
   /**
    * 串文用：這筆要回覆哪一筆 job（主貼）。
@@ -187,7 +205,7 @@ const JOB_COLUMNS = `
   status, attempts, content_id, permalink, last_error, retryable,
   approved_at, published_at, scheduled_for, reply_to_job_id,
   media_urls, qr_code_url, content_type,
-  reply_after_seconds, reply_style, content_signature,
+  reply_after_seconds, reply_style, content_signature, content_group_id,
   created_at, updated_at`;
 
 /** 確保佇列表存在(冪等)。 */
@@ -270,6 +288,17 @@ export async function ensurePublishTable(): Promise<void> {
     `ALTER TABLE social_publish_jobs
        ADD COLUMN IF NOT EXISTS reply_style TEXT`
   );
+  // ⚠️ 2026-12-27：內容群組（同一則內容發多平台 → 三筆 job 共用一個 group id）
+  //    審核台合成一張卡片、三平台勾選、一次核准。
+  await pool.query(
+    `ALTER TABLE social_publish_jobs
+       ADD COLUMN IF NOT EXISTS content_group_id TEXT`
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_social_jobs_group
+       ON social_publish_jobs (content_group_id)
+       WHERE content_group_id IS NOT NULL`
+  );
   await pool.query(
     `CREATE INDEX IF NOT EXISTS idx_social_publish_jobs_reply_to
        ON social_publish_jobs (reply_to_job_id)`
@@ -325,8 +354,8 @@ export async function createDraft(input: CreateDraftInput): Promise<PublishJob> 
     `INSERT INTO social_publish_jobs
        (platform, target_account_id, media_path, media_url, caption, status,
         reply_to_job_id, media_urls, qr_code_url, content_type,
-        reply_after_seconds, reply_style, content_signature)
-     VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7::jsonb, $8, $9, $10, $11, $12)
+        reply_after_seconds, reply_style, content_signature, content_group_id)
+     VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7::jsonb, $8, $9, $10, $11, $12, $13)
      RETURNING ${JOB_COLUMNS}`,
     [
       input.platform,
@@ -341,6 +370,9 @@ export async function createDraft(input: CreateDraftInput): Promise<PublishJob> 
       input.reply_after_seconds ?? null,
       input.reply_style ?? null,
       signature,
+      // ⭐ 2026-12-27：內容群組
+      //   呼叫端沒指定 → 用簽章當群組 id（同一內容的三平台自然共用同一個值）
+      input.content_group_id ?? `g-${signature}`,
     ]
   );
   return normalizeJob(rows[0]);
@@ -372,7 +404,17 @@ export function buildMediaUrls(
   return list;
 }
 
-/** ⭐ 2026-12-26：把 DB 回傳的 jsonb 欄位轉成 TS 型別。 */
+/**
+ * ⭐ 2026-12-26：把 DB 回傳的 jsonb 欄位轉成 TS 型別。
+ *
+ * ⚠️ 2026-12-27 修的 bug：timestamp 欄位（scheduled_for / approved_at /
+ *    published_at / created_at / updated_at）**沒有轉成字串**。
+ *    Postgres 的 timestamp 欄位經 node-postgres 會回傳 JS `Date` 物件，
+ *    而 `PublishJob` 宣告的是 `string | null` → 型別與實際不符。
+ *    → 後果：兩個「同一個時間」用 `===` 或 `new Set()` 比較會判定為不同
+ *      （Date 物件參考不同）→ 群組核准的「三平台同一時間」驗證會失敗。
+ *    → 一律轉 ISO 字串。
+ */
 export function normalizeJob(row: Record<string, unknown>): PublishJob {
   let mediaUrls: string[] = [];
   const raw = row.media_urls;
@@ -386,6 +428,15 @@ export function normalizeJob(row: Record<string, unknown>): PublishJob {
       mediaUrls = [];
     }
   }
+
+  /** timestamp → ISO 字串（Date 物件或字串都收） */
+  const ts = (v: unknown): string | null => {
+    if (v === null || v === undefined) return null;
+    if (v instanceof Date) return v.toISOString();
+    const s = String(v);
+    return s || null;
+  };
+
   return {
     ...(row as unknown as PublishJob),
     media_urls: mediaUrls,
@@ -396,6 +447,13 @@ export function normalizeJob(row: Record<string, unknown>): PublishJob {
         ? null
         : Number(row.reply_after_seconds),
     reply_style: row.reply_style ? String(row.reply_style) : null,
+    content_group_id: row.content_group_id ? String(row.content_group_id) : null,
+    // ⚠️ timestamp 一律轉 ISO 字串（見上方說明）
+    scheduled_for: ts(row.scheduled_for),
+    approved_at: ts(row.approved_at),
+    published_at: ts(row.published_at),
+    created_at: ts(row.created_at) ?? new Date().toISOString(),
+    updated_at: ts(row.updated_at) ?? new Date().toISOString(),
   };
 }
 
@@ -492,7 +550,198 @@ export async function approveWithReplies(
 }
 
 /**
- * ⭐ 2026-12-26：改排定時間（不重新核准）。
+ * ⭐ 2026-12-27：取得一個內容群組裡的所有 job。
+ *
+ * Isaac：「同一個內容被核准三次」→「三個平台做成勾選，一次核准」
+ */
+export async function listGroupJobs(
+  groupId: string
+): Promise<PublishJob[]> {
+  await ensurePublishTable();
+  const { rows } = await pool.query(
+    `SELECT ${JOB_COLUMNS}
+       FROM social_publish_jobs
+      WHERE content_group_id = $1
+      ORDER BY id`,
+    [groupId]
+  );
+  return rows.map((r) => normalizeJob(r));
+}
+
+/**
+ * ⭐ 2026-12-27：一次核准整個內容群組（勾選的平台）。
+ *
+ * 為什麼需要
+ * ----------
+ * Isaac：「不用同一個內容被核准三次」
+ * → 原本三平台是三筆獨立 job → 要按三次核准、三次排時間。
+ * → 現在勾選哪些平台 → 一次核准那些平台的 job（未勾選的不動）。
+ *
+ * ⚠️ 安全閘門維持不變：
+ *   - 每個 job 都要通過 validateForApproval（IG 沒媒體會被擋）
+ *   - 只影響 status='draft' 的 job（已核准的不重複處理）
+ *   - 回覆鏈（reply_to_job_id IS NOT NULL）**不參與**群組核准
+ *     → 它由主貼核准時連帶處理（見 approveWithReplies）
+ *
+ * @param groupId  群組 id
+ * @param platformIds 要核准的平台（勾選的那些）
+ * @param scheduledFor 排定發布時間（三平台同一時間）
+ * @returns 核准結果（成功幾筆、跳過幾筆、每筆的原因）
+ */
+export async function approveGroup(
+  groupId: string,
+  platformIds: string[],
+  scheduledFor?: Date | null
+): Promise<{
+  approved: number;
+  skipped: number;
+  results: Array<{
+    id: number;
+    platform: string;
+    ok: boolean;
+    reason?: string;
+  }>;
+}> {
+  await ensurePublishTable();
+
+  const jobs = await listGroupJobs(groupId);
+  const wanted = new Set(platformIds);
+  const results: Array<{
+    id: number;
+    platform: string;
+    ok: boolean;
+    reason?: string;
+  }> = [];
+  let approved = 0;
+  let skipped = 0;
+
+  // ⭐ 2026-12-27：群組的「最大公因數」限制檢查
+  //
+  // Isaac：「要注意不同平台的限制，比如字數，媒體等等的」
+  //   「以最大公因數來建立」
+  //
+  // → 一次核准多平台時，內容必須同時滿足**所有勾選平台**的限制
+  //   → 取交集（最嚴的那個）：字數取最小、圖片張數上限取最小、媒體需求取聯集
+  //
+  // ⚠️ 這是整組層級的檢查（在核准任何一筆之前先做）
+  //    → 不會出現「Threads 過了、IG 沒過」這種半成功的狀態。
+  const targetJobs = jobs.filter(
+    (j) =>
+      !j.reply_to_job_id &&
+      wanted.has(j.platform) &&
+      (j.status === 'draft' || j.status === 'rejected')
+  );
+
+  if (targetJobs.length > 0) {
+    const platforms = Array.from(
+      new Set(targetJobs.map((j) => j.platform as SocialPlatform))
+    ) as SocialPlatform[];
+
+    // 用群組內「最長的 caption」和「最多的媒體」來檢查
+    // → 因為三平台的文案可能不同（FB/IG 用簡短版），但要保證都能發
+    const longestCaption = targetJobs.reduce(
+      (longest, j) =>
+        (j.caption ?? '').length > (longest.caption ?? '').length ? j : longest,
+      targetJobs[0]
+    );
+    const mostMedia = targetJobs.reduce(
+      (most, j) =>
+        (j.media_urls?.length ?? 0) > (most.media_urls?.length ?? 0) ? j : most,
+      targetJobs[0]
+    );
+
+    const check = checkGroupConstraints(
+      stripDraftMarker(longestCaption.caption ?? ''),
+      mostMedia.media_urls,
+      platforms
+    );
+
+    if (!check.ok) {
+      // 整組不通過 → 一筆都不核准（並回報是哪個平台的要求最嚴）
+      for (const j of targetJobs) {
+        results.push({
+          id: j.id,
+          platform: j.platform,
+          ok: false,
+          reason: check.reason,
+        });
+      }
+      return { approved: 0, skipped: targetJobs.length, results };
+    }
+  }
+
+  for (const job of jobs) {
+    // 回覆鏈不參與群組核准 → 由主貼連帶處理
+    if (job.reply_to_job_id) {
+      continue;
+    }
+    // 沒勾選的平台 → 不動
+    if (!wanted.has(job.platform)) {
+      skipped += 1;
+      continue;
+    }
+    // 只處理 draft / rejected（已核准的不重複處理）
+    if (job.status !== 'draft' && job.status !== 'rejected') {
+      skipped += 1;
+      continue;
+    }
+
+    const check = validateForApproval(job, scheduledFor);
+    if (!check.ok) {
+      results.push({
+        id: job.id,
+        platform: job.platform,
+        ok: false,
+        reason: check.reason,
+      });
+      skipped += 1;
+      continue;
+    }
+
+    try {
+      await approve(job.id, scheduledFor);
+      approved += 1;
+      results.push({ id: job.id, platform: job.platform, ok: true });
+    } catch (e) {
+      results.push({
+        id: job.id,
+        platform: job.platform,
+        ok: false,
+        reason: e instanceof Error ? e.message : String(e),
+      });
+      skipped += 1;
+    }
+  }
+
+  return { approved, skipped, results };
+}
+
+/**
+ * ⭐ 2026-12-27：把某個平台的 job 從群組移出（取消勾選 → 不發那個平台）。
+ *
+ * 為什麼是「移出群組」而不是「刪除」
+ * --------------------------------------
+ * - 紅線：不 DELETE（審計軌跡保留）
+ * - 移出後 status 仍可保留 → Isaac 之後想加回來時改回 group id 即可
+ * - 群組核准時「沒勾選的平台 → 不動」→ 移出的 job 也不會被核准
+ */
+export async function detachFromGroup(
+  id: number
+): Promise<PublishJob | null> {
+  await ensurePublishTable();
+  const { rows } = await pool.query(
+    `UPDATE social_publish_jobs
+        SET content_group_id = NULL, updated_at = NOW()
+      WHERE id = $1
+        AND reply_to_job_id IS NULL
+      RETURNING ${JOB_COLUMNS}`,
+    [id]
+  );
+  return rows.length ? normalizeJob(rows[0]) : null;
+}
+
+/**
+ * ⭐ 2026-12-27：改排定時間（不重新核准）。
  *
  * 為什麼需要：
  *   原本只有 approve() 能設定 scheduled_for → 已核准的貼文**排定後**就不能再改。
