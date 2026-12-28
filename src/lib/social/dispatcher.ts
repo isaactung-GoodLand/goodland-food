@@ -720,7 +720,19 @@ export async function dispatchPublishes(
       }
 
       // ── 3. 媒體來源 ──
-      if (job.platform === 'instagram') {
+      //
+      // 🔴 2026-12-28：IG/FB 的**自回覆**不需要媒體（要的是主貼的 content_id）
+      //
+      //   實測事故：#4730（IG 主貼）的兩則自回覆被這裡擋掉 →
+      //     「缺少公開媒體 URL」→ needs_review → 平台上 0 則自回覆。
+      //
+      //   為什麼會被擋：自回覆是**純文字**（沒有媒體），
+      //   而這段檢查在 `callPublisher()` 之前 → 根本走不到留言路徑。
+      //
+      //   → 回覆跳過這個檢查（交給 callPublisher 的留言分支處理）。
+      const isReply = !!job.reply_to_job_id;
+
+      if (job.platform === 'instagram' && !isReply) {
         // IG 一定要公開 URL(Meta 端自己去抓)
         // ⚠️ 2026-12-26：媒體要看 media_urls（單一事實來源），不能只看 media_url
         const hasIgMedia =

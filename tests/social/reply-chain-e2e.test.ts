@@ -378,6 +378,70 @@ describe('自回覆端到端（2026-12-28 事故對應的防 regressions）', ()
     expect(post!.body?.reply_to_id).toBe('th_carousel_parent');
   });
 
+  it('🔴 2026-12-28 regression：IG 的自回覆不能被「缺少公開媒體 URL」擋掉', async () => {
+    // 實測事故（2026-12-28 21:2x）：#4730（IG 主貼）的兩則自回覆
+    //   被 dispatcher 的「媒體來源」檢查擋掉 → needs_review
+    //   → 訊息「缺少公開媒體 URL」→ 平台上 0 則自回覆。
+    //
+    //   根因：那段檢查在 callPublisher() **之前** → 走不到留言路徑。
+    //   而自回覆是**純文字**（本來就沒有媒體）。
+    //
+    // ⚠️ 這個測試要跑**整條 dispatcher 流程**（不是只測 callPublisher）
+    //    → 光測 publisher 層抓不到這個 bug。
+
+    const { dispatchPublishes } = await import('@/lib/social/dispatcher');
+
+    const parent = await createDraft({
+      platform: 'instagram',
+      target_account_id: `${PREFIX}igparent`,
+      caption: '[TH] IG 主貼',
+    });
+    const replies = await createReplyChain(parent.id, 'IG 主貼', {
+      platform: 'instagram',
+      target_account_id: `${PREFIX}igparent`,
+      media_url: null,
+      media_path: null,
+    });
+    expect(replies).toHaveLength(2);
+
+    const { replyIds } = await approveWithReplies(parent.id);
+    expect(replyIds).toHaveLength(2);
+
+    // 主貼發布成功 → 有 content_id 可留言
+    await pool.query(
+      `UPDATE social_publish_jobs SET status = 'publishing' WHERE id = $1`,
+      [parent.id]
+    );
+    await markPublished(parent.id, 'ig_media_parent', null);
+
+    // ⚠️ **不要**先呼叫 claimImmediateReplies()
+    //   → 那會把 status 設成 'publishing' → claimDue 就取不到了。
+    //
+    //   真實情況（#4730）：主貼**早就發布完**，回覆是之後才被核准的
+    //   → 這時是 `claimDue` 依「主貼 published_at + delay <= NOW()」取走
+    //     （實測：delay=0 且主貼已發布 → 立即到期）。
+    //   → 這正是 dispatcher 會走到的路徑。
+
+    // 走完整條 dispatcher 流程 → 必須發成功（不是 needs_review）
+    const summary = await dispatchPublishes({
+      platforms: ['instagram'],
+      targetPrefix: `${PREFIX}`,
+    });
+
+    // 回覆是純文字（沒有媒體）→ 舊版會在「媒體來源」檢查被擋掉
+    const replyJob = await getJob(replies[0].jobId);
+    expect(replyJob!.media_url).toBeNull();
+
+    const result = summary.results.find((r) => r.id === replies[0].jobId);
+    expect(result, 'IG 自回覆不該被判失敗').toBeDefined();
+    expect(result!.ok, `IG 自回覆失敗：${result!.error}`).toBe(true);
+
+    // 而且要真的打到留言端點
+    const commentCall = graphCalls.find((c) => c.path.includes('/comments'));
+    expect(commentCall, '應該走 /comments 端點').toBeDefined();
+    expect(commentCall!.path).toContain('ig_media_parent');
+  });
+
   it('🔴 publishThreadsCarousel 本身要接受並帶上 reply_to_id', async () => {
     // 直接測 publisher 層：輪播容器要帶 reply_to_id
     // ⚠️ 這是 12-28 發現的 bug（輪播路徑原本完全沒有 reply_to_id）
