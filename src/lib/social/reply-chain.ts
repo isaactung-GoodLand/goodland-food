@@ -34,6 +34,7 @@
 
 import { createDraft, type CreateDraftInput } from '@/lib/social/queue';
 import { buildReplyText, type ReplyRole } from '@/lib/social/reply-copy';
+import { pool } from '@/lib/db';
 
 /**
  * 回覆的延遲設定。
@@ -106,6 +107,58 @@ export async function createReplyJob(
   });
 
   return { job, text, templateId, purpose: plan.purpose };
+}
+
+/**
+ * ⭐ 2026-12-28：確保某則主貼**有**回覆鏈；沒有就補建。
+ *
+ * 為什麼需要這個（實測事故）
+ * ----------------------------
+ * Isaac：「4 分鐘並沒有第一則回覆」
+ *
+ * 根因：`createReplyChain()` 只在**建立草稿當下**跑，沒有 backfill。
+ * 12-26 建的那批草稿（第一版程式）永遠沒有回覆鏈 → 主貼發出去也沒有自回覆。
+ *
+ * → 光靠 backfill 腳本不夠 → **未來**每一筆新草稿都要保證有。
+ *   → 把「保證有回覆鏈」放在**核准時**（最後一道關卡）→ 結構性修好。
+ *
+ * 為什麼放在核准時（而不是建立時）
+ * --------------------------------
+ *   - 建立草稿的路徑很多（每日排程 / 週五批次 / 手動 API / 腳本）→ 容易漏
+ *   - 核准只有一條路徑（approveWithReplies / approveGroup）→ 不會漏
+ *   - 核准時才知道「這則真的要發出去」→ 該不該配自回覆才知道
+ *
+ * ⚠️ 補建的是 **draft** → 會在同一個交易流程裡被連帶核准（見 queue.ts）。
+ *
+ * @returns 回覆 job id 陣列（已存在的 + 新建的）
+ */
+export async function ensureReplyChain(
+  parentJobId: number,
+  parentCaption: string,
+  base: Pick<
+    CreateDraftInput,
+    'platform' | 'target_account_id' | 'media_path' | 'media_url'
+  >
+): Promise<number[]> {
+  // 已經有回覆鏈 → 不動（避免重複建立）
+  const { rows } = await pool.query(
+    `SELECT id FROM social_publish_jobs
+      WHERE reply_to_job_id = $1
+        AND status IN ('draft', 'approved', 'publishing', 'published')
+      LIMIT 1`,
+    [parentJobId]
+  );
+  if (rows.length > 0) {
+    const { rows: all } = await pool.query(
+      `SELECT id FROM social_publish_jobs WHERE reply_to_job_id = $1`,
+      [parentJobId]
+    );
+    return all.map((r) => Number(r.id));
+  }
+
+  // 沒有 → 補建
+  const created = await createReplyChain(parentJobId, parentCaption, base);
+  return created.map((c) => c.jobId);
 }
 
 /**

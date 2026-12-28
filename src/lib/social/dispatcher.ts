@@ -78,6 +78,8 @@ import {
 } from '@/lib/social/verify-published-post';
 // ⭐ 2026-12-26：多圖輪播發布（CAROUSEL）
 import { publishThreadsCarousel } from '@/lib/social/publish-threads-carousel';
+// 🔴 2026-12-28：IG/FB 的自回覆走留言 API（不是發貼文）
+import { publishComment } from '@/lib/social/publish-comment';
 import { checkForPlatform, probeVideo } from '@/lib/social/video-spec';
 // ⭐ 2026-12-26：目標帳號的單一事實來源（job 欄位優先，環境變數 fallback）
 import {
@@ -315,7 +317,7 @@ async function checkVideoSpec(
 }
 
 /** 依平台呼叫對應的 publisher。 */
-async function callPublisher(
+export async function callPublisher(
   job: PublishJob,
   accountId: string,
   token: string
@@ -330,6 +332,39 @@ async function callPublisher(
   //   3. 圖片 fallback 的順序不一致（FB/IG/Threads 各寫一次）→ 漂移
   const media = await resolveJobMedia(job);
   const caption = stripDraftMarker(job.caption);
+
+  // 🔴 2026-12-28：IG/FB 的**自回覆**走留言 API，不走「發貼文」路徑
+  //
+  //   為什麼要分流
+  //   ------------
+  //   自回覆是純文字、沒有媒體。若走「發貼文」路徑：
+  //     - IG：`publishInstagramFeed()` 強制要圖片 → 純文字一定失敗
+  //     - FB：會發成**獨立貼文**（垃圾串）
+  //   → 2026-12-27 的 dual dispatcher race 就是這樣產生 25 則重複垃圾串。
+  //
+  //   → 所以：只要這筆是回覆（reply_to_job_id 有值）且平台是 IG/FB
+  //     → 改用 POST /{id}/comments（留言）。
+  //
+  //   ⚠️ 主貼還沒發布 → 沒有 content_id 可留言 → 退回發貼文路徑（發成獨立貼文，
+  //      但至少不會失敗；實務上主貼沒發就不該有回覆被取件）。
+  if (job.reply_to_job_id && job.platform !== 'threads') {
+    const parent = await getJob(job.reply_to_job_id);
+    if (parent?.content_id) {
+      const r = await publishComment({
+        platform: job.platform as 'facebook' | 'instagram',
+        objectId: parent.content_id,
+        token,
+        message: caption,
+      });
+      return {
+        ok: r.ok,
+        contentId: r.commentId,
+        permalink: null,
+        error: r.error,
+        retryable: r.retryable,
+      };
+    }
+  }
 
   if (job.platform === 'facebook') {
     // ⚠️ 2026-12-26：Facebook 有兩條路
@@ -433,6 +468,9 @@ async function callPublisher(
       token,
       imageUrls: mediaUrls,
       text: caption,
+      // 🔴 2026-12-28：輪播也要帶 reply_to_id
+      //    （舊碼漏了 → 多圖主貼的回覆會發成獨立貼文，不是回覆）
+      replyToId,
     });
   }
 

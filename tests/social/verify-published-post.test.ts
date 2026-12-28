@@ -74,17 +74,15 @@ describe('expectedMediaForJob', () => {
 });
 
 describe('verifyPublishedPost', () => {
+  // 🔴 2026-12-28：端點改成 `/{contentId}` → Graph 回的是**物件本身**（不是 {data:[...]}）
+  //    → mock 的 payload 形狀同步改掉。
   it('輪播貼文：children 3 個 + CAROUSEL_ALBUM → 通過', async () => {
     mockGraph({
-      data: [
-        {
-          id: '123',
-          media_type: 'CAROUSEL_ALBUM',
-          permalink: 'https://www.threads.com/@goodland.food/post/ABC',
-          text: '在海外的香港人，終於不用出門也喝得到',
-          children: [{ id: 'a' }, { id: 'b' }, { id: 'c' }],
-        },
-      ],
+      id: '123',
+      media_type: 'CAROUSEL_ALBUM',
+      permalink: 'https://www.threads.com/@goodland.food/post/ABC',
+      text: '在海外的香港人，終於不用出門也喝得到',
+      children: { data: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] },
     });
 
     const v = await verifyPublishedPost({
@@ -103,14 +101,10 @@ describe('verifyPublishedPost', () => {
 
   it('🔴 事故重現：預期輪播 3 張，實際是 TEXT_POST → 不通過', async () => {
     mockGraph({
-      data: [
-        {
-          id: '456',
-          media_type: 'TEXT_POST',
-          permalink: 'https://www.threads.com/@goodland.food/post/XYZ',
-          text: '在海外的香港人，終於不用出門也喝得到',
-        },
-      ],
+      id: '456',
+      media_type: 'TEXT_POST',
+      permalink: 'https://www.threads.com/@goodland.food/post/XYZ',
+      text: '在海外的香港人，終於不用出門也喝得到',
     });
 
     const v = await verifyPublishedPost({
@@ -128,16 +122,76 @@ describe('verifyPublishedPost', () => {
     expect(v.problems.join(' ')).toContain('媒體數量不符');
   });
 
+  it('🔴 2026-12-28 regression：children 是 {data:[...]} 物件 → 數量要算對（不是 1）', async () => {
+    // 實測事故：Graph 回 children 是物件不是陣列，舊碼只認 Array.isArray
+    // → 輪播一律算成 1 張 → 成功的貼文被轉 needs_review
+    mockGraph({
+      id: '3968real',
+      media_type: 'CAROUSEL_ALBUM',
+      permalink: 'https://www.threads.com/@goodland.food/post/3968',
+      text: '同一個原理，兩個版本！',
+      children: { data: [{ id: 'x1' }, { id: 'x2' }] },
+    });
+
+    const v = await verifyPublishedPost({
+      threadsUserId: '999',
+      token: TOKEN,
+      contentId: '3968real',
+      expectedMediaCount: 2,
+      expectedMediaType: 'CAROUSEL_ALBUM',
+    });
+
+    expect(v.actualMediaCount).toBe(2);
+    expect(v.ok).toBe(true);
+  });
+
+  it('🔴 2026-12-28 regression：children 是陣列（舊形狀）也要算對', async () => {
+    mockGraph({
+      id: 'arr',
+      media_type: 'CAROUSEL_ALBUM',
+      text: '測試',
+      children: [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }],
+    });
+
+    const v = await verifyPublishedPost({
+      threadsUserId: '999',
+      token: TOKEN,
+      contentId: 'arr',
+      expectedMediaCount: 4,
+      expectedMediaType: 'CAROUSEL_ALBUM',
+    });
+
+    expect(v.actualMediaCount).toBe(4);
+    expect(v.ok).toBe(true);
+  });
+
+  it('🔴 2026-12-28 regression：用單篇端點 /{contentId}（不是 ?ids=）', async () => {
+    const spy = mockGraph({
+      id: 'single',
+      media_type: 'IMAGE',
+      text: '測試文案',
+    });
+
+    await verifyPublishedPost({
+      threadsUserId: '999',
+      token: TOKEN,
+      contentId: 'single',
+      expectedMediaCount: 1,
+      expectedMediaType: 'IMAGE',
+    });
+
+    const calledUrl = String(spy.mock.calls[0][0]);
+    expect(calledUrl).toContain('/single?');
+    // ⚠️ 舊碼用 ?ids= → Threads API 忽略它 → 抓到別篇貼文
+    expect(calledUrl).not.toContain('ids=');
+  });
+
   it('文案被吃掉 → 不通過', async () => {
     mockGraph({
-      data: [
-        {
-          id: '789',
-          media_type: 'IMAGE',
-          permalink: 'https://www.threads.com/@goodland.food/post/Q',
-          text: '',
-        },
-      ],
+      id: '789',
+      media_type: 'IMAGE',
+      permalink: 'https://www.threads.com/@goodland.food/post/Q',
+      text: '',
     });
 
     const v = await verifyPublishedPost({
@@ -155,13 +209,9 @@ describe('verifyPublishedPost', () => {
 
   it('permalink 尚未回傳 → 只是提示，不算失敗', async () => {
     mockGraph({
-      data: [
-        {
-          id: '999',
-          media_type: 'IMAGE',
-          text: '測試文案開頭在這裡',
-        },
-      ],
+      id: '999',
+      media_type: 'IMAGE',
+      text: '測試文案開頭在這裡',
     });
 
     const v = await verifyPublishedPost({
@@ -196,7 +246,9 @@ describe('verifyPublishedPost', () => {
   });
 
   it('查不到貼文 → 不通過', async () => {
-    mockGraph({ data: [] });
+    // ⚠️ 單篇端點查不到時回的是「沒有 id 的空物件」或 Graph error
+    //    → 兩種都要能判成「查不到」
+    mockGraph({});
 
     const v = await verifyPublishedPost({
       threadsUserId: '999',

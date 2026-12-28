@@ -67,11 +67,23 @@ export interface VerifyResult {
   problems: string[];
 }
 
-/** Threads 回傳的 media 型別 → 媒體數量 */
-function countMedia(obj: Record<string, unknown>): number {
-  // 輪播：children 陣列
+/**
+ * Threads 回傳的 media 型別 → 媒體數量
+ *
+ * 🔴 2026-12-28 修正（實測）：`children` **不是陣列**，是 `{ data: [...] }` 物件。
+ *    舊碼只認 `Array.isArray(children)` → 對輪播一律算出 1 張
+ *    → #3968 實際 2 張卻報「預期 2 張，實際 1 張」→ 成功的貼文被轉 needs_review。
+ *
+ *    → 兩種形狀都要認（Graph 有時回陣列、有時回 {data:[...]}）。
+ */
+export function countMedia(obj: Record<string, unknown>): number {
+  // 輪播：children 可能是 { data: [...] } 或直接是陣列
   const children = obj.children as unknown;
   if (Array.isArray(children)) return children.length;
+  if (children && typeof children === 'object') {
+    const inner = (children as Record<string, unknown>).data;
+    if (Array.isArray(inner)) return inner.length;
+  }
 
   // 單圖／影片：media_type 本身就是型別 → 1 個媒體
   const mt = obj.media_type as string | undefined;
@@ -109,11 +121,18 @@ export async function verifyPublishedPost(
     problems,
   };
 
+  // 🔴 2026-12-28 修正（實測）：端點改成 `/{contentId}`，不要用 `/{userId}/threads?ids=`
+  //
+  //    舊碼用 `?ids={contentId}` → **Threads API 忽略 `ids`** → 回傳該帳號最近 25 則
+  //    → `data[0]` 是「最新那篇」，不是被驗的那篇
+  //    → 實測：驗 2026-12-28 那篇時 data[0] 剛好是它（看似正常），
+  //       驗 2026-12-27 那篇時 data[0] 就變成別篇 → 媒體數量/文案全部對不上。
+  //
+  //    → 改用單篇端點，指定 id 直接回該則貼文（實測可用）。
   const url =
-    `${THREADS_BASE}/${threadsUserId}/threads` +
+    `${THREADS_BASE}/${encodeURIComponent(contentId)}` +
     `?fields=id,text,media_type,permalink,children,media` +
-    `&access_token=${encodeURIComponent(token)}` +
-    `&ids=${encodeURIComponent(contentId)}`;
+    `&access_token=${encodeURIComponent(token)}`;
 
   let payload: Record<string, unknown>;
   try {
@@ -139,12 +158,11 @@ export async function verifyPublishedPost(
     return result;
   }
 
-  const data = payload.data as unknown;
-  const item = Array.isArray(data)
-    ? (data[0] as Record<string, unknown> | undefined)
-    : (data as Record<string, unknown> | undefined);
+  // 🔴 單篇端點回的是**物件本身**（不是 { data: [...] }）→ 直接當成 item
+  const item = payload as Record<string, unknown>;
 
-  if (!item) {
+  // ⚠️ 單篇端點沒有回 id → 表示查不到（已刪除或權限不足）
+  if (!item.id) {
     problems.push('查不到該則貼文（可能已被刪除或 token 權限不足）');
     return result;
   }

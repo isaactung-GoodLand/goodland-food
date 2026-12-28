@@ -543,6 +543,71 @@ export async function approveReplyChain(
 }
 
 /**
+ * 🔴 2026-12-28：確保主貼**有**回覆鏈，沒有就補建，然後連帶核准。
+ *
+ * 為什麼需要（實測事故）
+ * ----------------------------
+ * Isaac：「4 分鐘並沒有第一則回覆」
+ *
+ * 根因：`createReplyChain()` 只在**建立草稿當下**跑。
+ * 12-26 建的那批草稿（第一版程式）→ 永遠沒有回覆鏈 → 主貼發出去也沒有自回覆。
+ * 實測：46 筆主貼裡只有 1 筆有回覆鏈。
+ *
+ * → 光靠 backfill 腳本不夠 → **未來**每一筆都要保證有。
+ *   → 放在**核准時**（最後一道關卡）→ 結構性修好。
+ *
+ * 為什麼放在核准時
+ * ----------------
+ *   - 建立草稿的路徑很多（每日排程 / 週五批次 / 手動 API / 腳本）→ 容易漏
+ *   - 核准只有一條路徑 → 不會漏
+ *
+ * ⚠️ 動態 import：reply-chain.ts 匯入本檔（createDraft）→ 直接 import 會循環相依。
+ *
+ * @param mainJobId 主貼 job id
+ * @returns 被連帶核准的回覆 job id 陣列
+ */
+export async function ensureAndApproveReplyChain(
+  mainJobId: number
+): Promise<number[]> {
+  await ensurePublishTable();
+
+  const main = await getJob(mainJobId);
+  if (!main) return [];
+
+  // 已經有回覆鏈 → 直接連帶核准
+  const { rows: existing } = await pool.query(
+    `SELECT id FROM social_publish_jobs WHERE reply_to_job_id = $1 LIMIT 1`,
+    [mainJobId]
+  );
+
+  if (existing.length === 0) {
+    // 沒有 → 補建（動態 import，避免與 reply-chain.ts 循環相依）
+    //
+    // ⚠️ 2026-12-28：補建失敗**不能**讓主貼的核准失敗。
+    //    - createDraft() 有去重閘門 → 兩則主貼文案相同時會撞 DuplicateContentError
+    //    - 主貼發不出去 → Isaac 的內容整個卡住 → 比沒有自回覆更糟
+    // → 補建失敗只記錄，不中斷核准。
+    try {
+      const { ensureReplyChain } = await import('./reply-chain');
+      await ensureReplyChain(mainJobId, stripDraftMarker(main.caption ?? ''), {
+        platform: main.platform,
+        target_account_id: main.target_account_id,
+        media_url: null, // ⚠️ 回覆一律純文字
+        media_path: null,
+      });
+    } catch (e) {
+      console.error(
+        `[social/queue] 補建回覆鏈失敗（主貼 ${mainJobId}）: ${
+          e instanceof Error ? e.message : String(e)
+        }`
+      );
+    }
+  }
+
+  return approveReplyChain(mainJobId);
+}
+
+/**
  * ⭐ 2026-12-27：核准一則主貼時，**連帶核准它的回覆鏈**。
  *
  * 為什麼需要
@@ -579,7 +644,9 @@ export async function approveWithReplies(
   }
 
   const job = await approve(id, scheduledFor);
-  const replyIds = await approveReplyChain(id);
+  // 🔴 2026-12-28：改成「確保有回覆鏈 → 連帶核准」
+  //    （舊版只連帶核准「已存在」的回覆 → 沒有回覆鏈的主貼就靜靜地沒有自回覆）
+  const replyIds = await ensureAndApproveReplyChain(id);
 
   return { job, replyIds };
 }

@@ -38,6 +38,19 @@ export interface CarouselPublishInput {
   /** 貼文文字（最多 500 bytes） */
   text?: string | null;
   isAiGenerated?: boolean;
+  /**
+   * 🔴 2026-12-28 新增：要回覆的貼文 id（官方參數 reply_to_id）。
+   *
+   * 為什麼補這個
+   * ------------
+   * `publish-threads.ts`（單則）有 `reply_to_id`，但**輪播路徑沒有**
+   * → 多圖主貼的自回覆會發成**獨立貼文**（不是回覆）→ 垃圾串。
+   * → 而且產品篇（culture 9 筆 / product 7 筆 threads 草稿）幾乎都是多圖。
+   *
+   * ⚠️ 官方規格：reply_to_id 只能帶在**最後那個容器**（media_type=CAROUSEL）上，
+   *    子容器（is_carousel_item=true）不能帶。
+   */
+  replyToId?: string | null;
   /** 每個子容器輪詢 ready 的最長毫秒（預設 90 秒） */
   containerReadyTimeoutMs?: number;
   /** 輪詢間隔毫秒（預設 2000） */
@@ -149,6 +162,7 @@ export async function publishThreadsCarousel(
     imageUrls,
     text,
     isAiGenerated,
+    replyToId,
     containerReadyTimeoutMs = 90_000,
     containerPollIntervalMs = 2000,
   } = input;
@@ -247,6 +261,9 @@ export async function publishThreadsCarousel(
   };
   if (text) carouselBody.text = text;
   if (isAiGenerated != null) carouselBody.is_ai_generated = String(isAiGenerated);
+  // 🔴 2026-12-28：reply_to_id 帶在**輪播容器**上（不是子容器）
+  //    → 多圖主貼的自回覆才會真的變成「回覆」，而不是獨立貼文。
+  if (replyToId) carouselBody.reply_to_id = replyToId;
 
   let carouselId: string;
   try {

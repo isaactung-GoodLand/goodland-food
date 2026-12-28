@@ -22,7 +22,7 @@
 import { NextRequest } from 'next/server';
 import {
   approveGroup,
-  approveReplyChain,
+  ensureAndApproveReplyChain,
   listGroupJobs,
   validateForApproval,
 } from '@/lib/social/queue';
@@ -91,7 +91,9 @@ export async function POST(
     for (const r of result.results) {
       if (!r.ok) continue;
       // 只連帶核准**這一筆自己的**回覆鏈（不碰別的主貼）
-      const replyIds = await approveReplyChain(r.id);
+      // 🔴 2026-12-28：改成 ensureAndApproveReplyChain → 沒有回覆鏈會**補建**
+      //    （12-26 那批草稿就是沒有回覆鏈 → 主貼發出去也沒自回覆）
+      const replyIds = await ensureAndApproveReplyChain(r.id);
       replyCount += replyIds.length;
     }
 
