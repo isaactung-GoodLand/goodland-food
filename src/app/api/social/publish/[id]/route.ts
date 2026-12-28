@@ -157,6 +157,9 @@ export async function PATCH(
           );
         }
       }
+      // ⭐ 2026-12-28：允許傳 null（= 刪除 QR）
+      //    舊版 `body.qr_code_url === null` 會被 isPublicHttpsUrl 擋掉 /
+      //    queue 那邊也跳過 null → 「刪除 QR」按鈕永遠沒作用。
       update.qr_code_url = qr;
     }
 

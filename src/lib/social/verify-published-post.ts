@@ -203,16 +203,26 @@ export async function verifyPublishedPost(
  *      2. media_urls 有 1 張 → IMAGE
  *      3. media_path 是影片副檔名 → VIDEO
  *      4. 都不符 → TEXT_POST
+ *
+ * ⭐ 2026-12-28：**qr_code_url 也要算進去**。
+ *    舊版只讀 media_urls → 產品篇的賣場 QR 不在預期內
+ *    → 發布後驗證會誤報「媒體數量不符」（實際多一張 QR）。
  */
 export function expectedMediaForJob(job: {
   media_url?: string | null;
   media_urls?: string[] | null;
   media_path?: string | null;
+  qr_code_url?: string | null;
 }): { type: ExpectedMediaType; count: number } {
   const urls = (job.media_urls ?? []).filter(Boolean);
 
-  if (urls.length >= 2) return { type: 'CAROUSEL_ALBUM', count: urls.length };
-  if (urls.length === 1) return { type: 'IMAGE', count: 1 };
+  // ⭐ QR Code 是「最後一張圖」→ 要算進媒體數量
+  const qr = job.qr_code_url;
+  const hasQr = !!qr && !urls.includes(qr);
+  const total = urls.length + (hasQr ? 1 : 0);
+
+  if (total >= 2) return { type: 'CAROUSEL_ALBUM', count: total };
+  if (total === 1) return { type: 'IMAGE', count: 1 };
 
   const path = job.media_path ?? '';
   if (/\.(mp4|mov|m4v|webm)(\?|$)/i.test(path)) return { type: 'VIDEO', count: 1 };

@@ -260,3 +260,29 @@ export function mediaAssetUrl(id: number, baseUrl?: string): string {
     'https://goodland-food.vercel.app';
   return `${base.replace(/\/$/, '')}/api/social/media/${id}`;
 }
+
+/**
+ * ⭐ 2026-12-28：查素材的真正型別（圖片 or 影片）。
+ *
+ * 為什麼需要
+ * ----------
+ * 素材的公開網址是 `/api/social/media/<id>` —— **沒有副檔名**。
+ * → 只看副檔名會把影片誤判成圖片（實測踩過好幾次）。
+ * → 這裡查 `social_media_assets.mime_type` 拿真正的型別。
+ *
+ * @returns 'image' | 'video' | 'unknown'
+ */
+export async function getMediaAssetKind(
+  id: number
+): Promise<'image' | 'video' | 'unknown'> {
+  await ensureMediaAssetTable();
+  const { rows } = await pool.query(
+    `SELECT mime_type FROM social_media_assets WHERE id = $1`,
+    [id]
+  );
+  if (!rows.length) return 'unknown';
+  const mime = String(rows[0].mime_type ?? '').toLowerCase();
+  if (mime.startsWith('video/')) return 'video';
+  if (mime.startsWith('image/')) return 'image';
+  return 'unknown';
+}

@@ -25,6 +25,8 @@ import {
 } from './dedup';
 // ⭐ 2026-12-27：跨平台限制（字數、媒體…）的單一事實來源
 import { checkGroupConstraints } from './platform-constraints';
+// ⭐ 2026-12-28：媒體型別判斷的單一事實來源（副檔名 + 素材 route 兩種形態）
+import { isVideoAssetUrl } from './media-kind';
 
 export type PublishStatus =
   | 'draft'
@@ -550,6 +552,43 @@ export async function approveWithReplies(
 }
 
 /**
+ * ⭐ 2026-12-28：把欄位賦值轉成 SQL SET 子句。
+ *
+ * 🔴 為什麼需要這個函式（抽出來才能測）
+ * --------------------------------------
+ * Postgres 對**同一欄位賦值兩次**會直接報錯：
+ *   `ERROR: multiple assignments to same column "media_url"`
+ * → 整個 UPDATE 失敗 → Isaac 換不了媒體。
+ *
+ * 實測觸發路徑：把「圖片草稿」改成影片時，前端會同時送
+ *   media_urls: []（圖片清單清空）
+ *   media_url: '<影片網址>'（換成影片）
+ * → 舊碼 push 兩次 media_url → 整個儲存失敗。
+ *
+ * → 這個函式保證：**每個欄位最多出現一次**（後者覆蓋前者）。
+ *
+ * @param entries [欄位名, 值] 的配對（可重複同欄位 → 後者贏）
+ * @param startParam 參數編號的起點（$2 → 2）
+ * @returns SET 子句陣列（不含 updated_at）
+ */
+export function buildUpdateAssignments(
+  entries: Array<[string, unknown]>,
+  startParam: number
+): string[] {
+  // Map → 同欄位重複賦值時「後者覆蓋前者」，只留一個
+  const colValues = new Map<string, unknown>();
+  for (const [col, value] of entries) colValues.set(col, value);
+
+  const sets: string[] = [];
+  let next = startParam;
+  for (const [col, value] of colValues) {
+    sets.push(`${col} = $${next}`);
+    next += 1;
+  }
+  return sets;
+}
+
+/**
  * ⭐ 2026-12-27：取得一個內容群組裡的所有 job。
  *
  * Isaac：「同一個內容被核准三次」→「三個平台做成勾選，一次核准」
@@ -566,6 +605,93 @@ export async function listGroupJobs(
     [groupId]
   );
   return rows.map((r) => normalizeJob(r));
+}
+
+/**
+ * ⭐ 2026-12-28：一次改**整個群組**的媒體（配圖 / QR / 影片）。
+ *
+ * 為什麼需要
+ * ----------
+ * 審核台的群組卡片（三平台勾選那張）原本**完全沒有媒體編輯 UI**
+ * → Isaac 在群組模式下沒辦法加圖／換圖。
+ * → 單篇卡片有「+ 新增配圖 / 從素材庫選 / 上傳影片」，
+ *   群組卡片沒有 → 48 筆待處理草稿裡有 29 筆在群組裡 → 全部無法加圖。
+ *
+ * ⚠️ 三平台本來就是**同一則內容** → 配圖應該一致
+ *    → 一次套用到群組內所有平台的主貼（不是只改一個）。
+ *
+ * 安全語質（與 updateDraft 相同）：
+ *   - 只改 status='draft' / 'rejected' 的 job
+ *     （已 approved 的不能改 → 否則「實際發出去的」與「核准時看到的」不一致）
+ *   - 回覆鏈（reply_to_job_id IS NOT NULL）**不參與**
+ *     （自回覆一律是純文字，見 reply-chain.ts）
+ *
+ * @returns 每個 job 的結果（成功 / 跳過 + 原因）
+ */
+export async function updateGroupMedia(
+  groupId: string,
+  input: {
+    media_urls?: string[] | null;
+    qr_code_url?: string | null;
+    media_url?: string | null;
+    remove_media_url?: boolean;
+  }
+): Promise<{
+  updated: number;
+  skipped: number;
+  results: Array<{
+    id: number;
+    platform: string;
+    ok: boolean;
+    reason?: string;
+  }>;
+}> {
+  await ensurePublishTable();
+
+  const jobs = await listGroupJobs(groupId);
+  const results: Array<{
+    id: number;
+    platform: string;
+    ok: boolean;
+    reason?: string;
+  }> = [];
+  let updated = 0;
+  let skipped = 0;
+
+  for (const job of jobs) {
+    // 回覆鏈不參與（自回覆是純文字）
+    if (job.reply_to_job_id) {
+      skipped += 1;
+      continue;
+    }
+    // 已核准的不改（可能已被 dispatcher 取走）
+    if (job.status !== 'draft' && job.status !== 'rejected') {
+      skipped += 1;
+      results.push({
+        id: job.id,
+        platform: job.platform,
+        ok: false,
+        reason: `狀態為 ${job.status}，不可編輯`,
+      });
+      continue;
+    }
+
+    try {
+      await updateDraft(job.id, input);
+      updated += 1;
+      results.push({ id: job.id, platform: job.platform, ok: true });
+    } catch (e) {
+      skipped += 1;
+      results.push({
+        id: job.id,
+        platform: job.platform,
+        ok: false,
+        reason: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
+
+  return { updated, skipped, results };
 }
 
 /**
@@ -644,15 +770,23 @@ export async function approveGroup(
         (j.caption ?? '').length > (longest.caption ?? '').length ? j : longest,
       targetJobs[0]
     );
-    const mostMedia = targetJobs.reduce(
-      (most, j) =>
-        (j.media_urls?.length ?? 0) > (most.media_urls?.length ?? 0) ? j : most,
-      targetJobs[0]
-    );
+    // ⭐ 2026-12-28：媒體數量要**含 QR Code**（QR 是最後一張圖，真的會發出去）
+    //    舊版只看 media_urls → 實際會發 3 張但檢查只算 2 張
+    //    → 差 1 張可能剛好超上限（Threads/IG 上限 20、FB 10）
+    //    → 會在發布時被 Meta 拒絕。
+    const mostMedia = targetJobs.reduce((most, j) => {
+      const jCount = (j.media_urls?.length ?? 0) + (j.qr_code_url ? 1 : 0);
+      const mCount =
+        (most.media_urls?.length ?? 0) + (most.qr_code_url ? 1 : 0);
+      return jCount > mCount ? j : most;
+    }, targetJobs[0]);
 
     const check = checkGroupConstraints(
       stripDraftMarker(longestCaption.caption ?? ''),
-      mostMedia.media_urls,
+      [
+        ...(mostMedia.media_urls ?? []),
+        ...(mostMedia.qr_code_url ? [mostMedia.qr_code_url] : []),
+      ],
       platforms
     );
 
@@ -805,17 +939,21 @@ export function validateForApproval(
     PublishJob,
     'platform' | 'caption' | 'media_url' | 'media_path'
   > &
-    Partial<Pick<PublishJob, 'media_urls'>>,
+    Partial<Pick<PublishJob, 'media_urls' | 'qr_code_url'>>,
   scheduledFor?: Date | null
 ): { ok: boolean; reason?: string } {
   const hasCaption = !!(job.caption ?? '').trim();
   // ⚠️ 2026-12-26：媒體要看三個地方，不是只看 media_url。
   //   media_urls 是「最終輪播順序」的單一事實來源（createDraft / updateDraft
   //   都用它），有些草稿只填 media_urls 而 media_url 沒同步到 → 誤判「沒媒體」。
+  //
+  // ⭐ 2026-12-28：qr_code_url 也要算（QR 本身就是一張圖 → 真的會發出去）
+  //   → 只有 qr_code_url 的草稿不該被判定為「沒媒體」。
   const hasMedia = !!(
     job.media_url ||
     job.media_path ||
-    (job.media_urls && job.media_urls.length > 0)
+    (job.media_urls && job.media_urls.length > 0) ||
+    job.qr_code_url
   );
 
   if (!hasCaption && !hasMedia) {
@@ -936,10 +1074,12 @@ export function stripDraftMarker(caption: string | null | undefined): string {
  * ⚠️ Isaac 的要求：「如果是影片就不要用」→ 影片不能當配圖。
  *    影片草稿（Facebook 短影音）的媒體本身就是影片，
  *    把它當「配圖」會讓 `<img>` 永遠載不進（畫面留空白）。
+ *
+ * ⭐ 2026-12-28：實作搬到 `media-kind.ts`（單一事實來源）。
+ *    這裡保留轉呼叫，避免其他檔案的 import 全部要改。
  */
 export function isVideoUrl(url: string | null | undefined): boolean {
-  if (!url) return false;
-  return /\.(mp4|mov|m4v|webm)(\?|$)/i.test(url);
+  return isVideoAssetUrl(url);
 }
 
 /**
@@ -963,12 +1103,26 @@ export async function updateDraft(
   const params: unknown[] = [id];
   let next = 2;
 
-  const push = (col: string, value: unknown) => {
-    sets.push(`${col} = $${next}`);
-    params.push(value);
-    next += 1;
-  };
+  /**
+   * ⭐ 2026-12-28：同一欄位只能賦值**一次**。
+   *
+   * 🔴 實測 bug：Postgres 對同一欄位賦值兩次會直接報錯
+   *    `ERROR: multiple assignments to same column "media_url"` → **整個儲存失敗**。
+   *
+   *    觸發路徑：把「圖片草稿」改成影片時，前端會同時送
+   *      media_urls: []（圖片清單清空）
+   *      media_url: '<影片網址>'（換成影片）
+   *    → updateDraft 會 push media_url 兩次（一次 null、一次影片網址）
+   *    → 整個 PATCH 失敗 → Isaac 換不了影片。
+   *
+   * → 用 `colValues` map：**後來的覆蓋先前的**，只輸出一個欄位。
+   */
+  const colValues = new Map<string, unknown>();
 
+  const push = (col: string, value: unknown) => {
+    // 同欄位重複賦值 → 後者覆蓋前者（而不是產生兩段 SQL）
+    colValues.set(col, value);
+  };
   // 現況（判斷 marker 與媒體型別都要用）
   const current = await getJob(id);
   if (!current) throw new Error(`job ${id} 不存在`);
@@ -990,8 +1144,12 @@ export async function updateDraft(
     //
     // ⚠️ 影片草稿的 media_urls 本來就是空的（影片不是配圖），
     //    這時**不能**把 media_url 清成 null → 會把影片本身刪掉。
-    const originalIsVideo =
-      !!current?.media_url && isVideoUrl(current.media_url);
+    //
+    // ⭐ 2026-12-28 修正：判斷「原本是影片」不能只看**副檔名**。
+    //    素材走 `/api/social/media/<id>`（沒有副檔名）→ 影片也會被誤判成圖片
+    //    → 這裡會把 media_url 清成 null → **影片被刪掉**。
+    //    → 改用 `isVideoAssetUrl()`（看 /api/social/media/ 路徑 + 副檔名兩種來源）。
+    const originalIsVideo = isVideoAssetUrl(current?.media_url);
     if (!originalIsVideo) {
       const first = input.media_urls.find(
         (u): u is string => typeof u === 'string' && u.trim() !== ''
@@ -999,9 +1157,15 @@ export async function updateDraft(
       push('media_url', first ?? null);
     }
   }
-  if (input.qr_code_url !== undefined && input.qr_code_url !== null) {
+
+  // ⭐ 2026-12-28 修正（Bug F）：`qr_code_url` 允許傳 null（= 刪除 QR）。
+  //
+  //    原本寫 `input.qr_code_url !== undefined && input.qr_code_url !== null`
+  //    → 傳 null 會被**整段跳過** → 審核台的「刪除 QR」按鈕永遠沒作用。
+  if (input.qr_code_url !== undefined) {
     push('qr_code_url', input.qr_code_url);
   }
+
   if (input.media_url !== undefined && input.media_url !== null) {
     push('media_url', input.media_url);
   }
@@ -1013,13 +1177,20 @@ export async function updateDraft(
     push('media_url', null);
   }
 
-  if (sets.length === 0) {
+  if (colValues.size === 0) {
     // 沒有要改的欄位 → 原樣回傳（不做多餘寫入）
     const job = await getJob(id);
     if (!job) throw new Error(`job ${id} 不存在`);
     return job;
   }
 
+  // 把 colValues 轉成 SET 子句（每個欄位只出現一次）
+  // ⚠️ 用共用的 buildUpdateAssignments → 同欄位重複賦值只會有一個
+  for (const [col, value] of colValues) {
+    sets.push(`${col} = $${next}`);
+    params.push(value);
+    next += 1;
+  }
   sets.push('updated_at = NOW()');
 
   const { rows } = await pool.query(

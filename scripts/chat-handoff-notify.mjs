@@ -88,6 +88,41 @@ if (rows.length === 0) {
   process.exit(0);
 }
 
+// ── 🔴 測試資料過濾（2026-12-27）────────────────────────────
+// 背景：vitest 測試長期寫進正式 Neon 庫 → 產生假的 handoff
+//       （sender_id 形如 u-price-* / u-miss-* / u-notify-* / u-reset-* / u-spam-*）。
+//       這些不是真實客人，卻被推成「🔔 LINE 客服需人工處理」騷擾 Isaac。
+//
+// 真實客人的 LINE sender id = 'U' + 32 碼 hex。
+// → 非此格式的一律視為測試資料，不推、不標記（留 pending 讓人查）。
+//
+// ⚠️ 只 UPDATE 不 DELETE（紅線）。
+const REAL_LINE_SENDER_RE = /^U[0-9a-f]{32}$/i;
+
+function isTestSender(senderId) {
+  const id = String(senderId || '');
+  if (!id) return true;
+  if (id.startsWith('u-')) return true; // 測試慣用前綴
+  if (id.startsWith('test')) return true;
+  return !REAL_LINE_SENDER_RE.test(id);
+}
+
+const realRows = rows.filter((r) => !isTestSender(r.sender_id));
+const testRows = rows.filter((r) => isTestSender(r.sender_id));
+
+if (testRows.length > 0) {
+  console.error(
+    `[chat-handoff-notify] 略過 ${testRows.length} 筆測試資料（sender_id 非真實 LINE 格式）: ` +
+      testRows.map((r) => `#${r.id}`).join(', '),
+  );
+}
+
+if (realRows.length === 0) {
+  // 只有測試資料 → 什麼都不輸出（watchdog 模式，避免雜訊）
+  await client.end();
+  process.exit(0);
+}
+
 // ── 組訊息 ──────────────────────────────────────────────────
 const REASON_LABEL = {
   wholesale: '報價/大量/代理（需人工確認）',
@@ -130,7 +165,7 @@ function fmt(r) {
 // (B) 沒有 → 把訊息印到 stdout，由 Hermes cron 的 deliver 機制遞送
 //     （首選：不需要在這支腳本裡存 chat id，也不碰憑證）
 
-const messages = rows.map(fmt);
+const messages = realRows.map(fmt);
 
 if (DRY) {
   console.log(messages.join('\n\n---\n\n'));
@@ -141,7 +176,7 @@ if (DRY) {
 let sentIds = [];
 
 if (TOKEN && CHAT_ID) {
-  for (let i = 0; i < rows.length; i++) {
+  for (let i = 0; i < realRows.length; i++) {
     const text = messages[i];
     try {
       const res = await fetch(`https://api.telegram.org/bot${TOKEN}/sendMessage`, {
@@ -158,7 +193,7 @@ if (TOKEN && CHAT_ID) {
         console.error(`Telegram 送出失敗: HTTP ${res.status} ${JSON.stringify(data).slice(0, 200)}`);
         continue;
       }
-      sentIds.push(rows[i].id);
+      sentIds.push(realRows[i].id);
     } catch (e) {
       console.error(`Telegram 送出例外: ${String(e)}`);
     }
@@ -171,7 +206,7 @@ if (TOKEN && CHAT_ID) {
     );
   }
   await client.end();
-  console.error(`已送出 ${sentIds.length}/${rows.length} 筆 handoff 通知`);
+  console.error(`已送出 ${sentIds.length}/${realRows.length} 筆 handoff 通知`);
   process.exit(0);
 }
 
@@ -185,6 +220,6 @@ await c2.connect();
 await c2.query(
   `UPDATE chat_handoffs SET status = 'notified', notified_at = NOW()
     WHERE id = ANY($1::int[])`,
-  [rows.map((r) => r.id)],
+  [realRows.map((r) => r.id)],
 );
 await c2.end();

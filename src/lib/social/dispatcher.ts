@@ -85,6 +85,8 @@ import {
   PLATFORM_TARGET_SPEC,
   resolveTargetAccount,
 } from '@/lib/social/target-account';
+// ⭐ 2026-12-28：草稿媒體的單一事實來源（含 QR Code 附加 + 影片判定）
+import { resolveJobMedia } from '@/lib/social/job-media';
 // ⭐ 2026-12-26：DB 憑證（OAuth callback 寫入 → dispatcher 讀取）
 import {
   getSocialCredential,
@@ -318,6 +320,17 @@ async function callPublisher(
   accountId: string,
   token: string
 ): Promise<DispatchOutcome> {
+  // ⭐ 2026-12-28：媒體解析走**單一事實來源**（job-media.ts）。
+  //
+  //   這一步解決三個實測 bug：
+  //   1. **QR Code 從來沒被加進去** → 產品篇的賣場 QR 不會出現在貼文裡
+  //      （舊碼只讀 media_urls，沒讀 qr_code_url）
+  //   2. **影片判定只看副檔名** → 素材 route（/api/social/media/<id>）沒副檔名
+  //      → 影片被當圖片 → IG/Threads 直接拒收
+  //   3. 圖片 fallback 的順序不一致（FB/IG/Threads 各寫一次）→ 漂移
+  const media = await resolveJobMedia(job);
+  const caption = stripDraftMarker(job.caption);
+
   if (job.platform === 'facebook') {
     // ⚠️ 2026-12-26：Facebook 有兩條路
     //
@@ -326,37 +339,22 @@ async function callPublisher(
     //
     // 之前只有 Reel 一條路 → 移除影片後的草稿會在核准階段就報
     // 「Facebook 貼文需要媒體」，發布階段也會失敗。
-    //
-    // 影片判斷：看 media_url / media_path 的副檔名。
-    const fbVideo =
-      /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_url ?? '') ||
-      /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_path ?? '');
-
-    if (fbVideo) {
+    if (media.video) {
       const r = await publishFacebookReel({
         pageId: accountId,
         pageToken: token,
         filePath: job.media_path,
-        fileUrl: job.media_url,
-        caption: stripDraftMarker(job.caption),
+        fileUrl: media.video,
+        caption,
       });
       return r;
     }
 
-    // 圖文：圖片網址取 media_urls（單一事實來源），沒有就退回 media_url
-    const fbImages = (
-      Array.isArray(job.media_urls) && job.media_urls.length > 0
-        ? job.media_urls
-        : job.media_url
-          ? [job.media_url]
-          : []
-    ).filter((u) => !!u && !/\.(mp4|mov|m4v|webm)(\?|$)/i.test(u));
-
     const r = await publishFacebookFeed({
       pageId: accountId,
       pageToken: token,
-      caption: stripDraftMarker(job.caption),
-      imageUrls: fbImages,
+      caption,
+      imageUrls: media.images,
     });
     return r;
   }
@@ -368,34 +366,21 @@ async function callPublisher(
     //   沒影片 → 圖文貼文（單張圖片或輪播）
     //
     // 甘田的 IG 內容是產品圖文 → 圖文路徑才是主要用途。
-    const igVideo =
-      /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_url ?? '') ||
-      /\.(mp4|mov|m4v|webm)(\?|$)/i.test(job.media_path ?? '');
-
-    if (igVideo) {
+    if (media.video) {
       const r = await publishInstagramReel({
         igUserId: accountId,
         token,
-        videoUrl: job.media_url as string,
-        caption: stripDraftMarker(job.caption),
+        videoUrl: media.video,
+        caption,
       });
       return r;
     }
 
-    // 圖文：圖片網址取 media_urls（單一事實來源），沒有就退回 media_url
-    const igImages = (
-      Array.isArray(job.media_urls) && job.media_urls.length > 0
-        ? job.media_urls
-        : job.media_url
-          ? [job.media_url]
-          : []
-    ).filter((u) => !!u && !/\.(mp4|mov|m4v|webm)(\?|$)/i.test(u));
-
     const r = await publishInstagramFeed({
       igUserId: accountId,
       token,
-      imageUrls: igImages,
-      caption: stripDraftMarker(job.caption),
+      imageUrls: media.images,
+      caption,
     });
     return r;
   }
@@ -417,10 +402,8 @@ async function callPublisher(
   //    → 改成用「media_urls 有幾張」判斷（單一事實來源），不看副檔名。
   //      影片的判定才需要副檔名（媒體 route 只出圖片，所以 media_urls 一定是圖）。
   //
-  // ⭐ 2026-12-26：剝掉排程 marker（[TH]）——它是內部標記，不是貼文內容。
-  const caption = stripDraftMarker(job.caption);
-
-  const mediaUrls = Array.isArray(job.media_urls) ? job.media_urls.filter(Boolean) : [];
+  // ⭐ 2026-12-28：mediaUrls 改用 job-media.ts 的解析結果
+  //    （**包含 qr_code_url** → 產品篇的賣場 QR 真的會發出去）。
 
   // ── 串文：要回覆哪一則 ──
   //
@@ -435,11 +418,9 @@ async function callPublisher(
     }
   }
 
-  // 影片判定：media_path / media_url 的副檔名（media_urls 只放圖片）
-  const videoSource = job.media_path ?? job.media_url ?? '';
-  const hasVideo = !!videoSource && /\.(mp4|mov|m4v|webm)(\?|$)/i.test(videoSource);
+  const mediaUrls = media.images;
 
-  // ⭐ 多圖輪播（CAROUSEL）：media_urls 有 2 張以上
+  // ⭐ 多圖輪播（CAROUSEL）：圖片有 2 張以上
   //
   //    官方規格：每張圖建一個子容器（is_carousel_item=true），
   //          再建一個 media_type=CAROUSEL 的容器把 children 串起來。
@@ -455,19 +436,19 @@ async function callPublisher(
     });
   }
 
-  if (hasVideo) {
+  if (media.video) {
     return await publishThreadsPost({
       threadsUserId: accountId,
       token,
-      videoUrl: job.media_path ?? job.media_url ?? undefined,
+      videoUrl: media.video,
       mediaType: 'VIDEO',
       text: caption,
       replyToId,
     });
   }
 
-  // 圖文：media_urls 優先（單一事實來源），退回 media_url
-  const imageUrl = mediaUrls[0] ?? job.media_url ?? undefined;
+  // 圖文：media.images 優先（單一事實來源，含 QR）
+  const imageUrl = mediaUrls[0] ?? undefined;
   if (imageUrl) {
     return await publishThreadsPost({
       threadsUserId: accountId,

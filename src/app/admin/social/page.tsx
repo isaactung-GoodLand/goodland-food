@@ -35,6 +35,20 @@ interface DraftJob {
   media_urls: string[];
   /** 賣場 QR Code */
   qr_code_url: string | null;
+  /**
+   * ⭐ 2026-12-28：實際會發出去的**圖片**清單（含 QR，最後一張）。
+   *
+   * 由後端 `resolveJobMedia()` 算好 → 前端直接用
+   * → 顯示跟實際發布**一定一致**（不會各算各的）。
+   */
+  effective_images: string[];
+  /**
+   * ⭐ 2026-12-28：影片（不是圖片）。
+   *
+   * ⚠️ 素材走 `/api/social/media/<id>`（沒有副檔名）
+   *    → 前端不能只看副檔名判斷 → 由後端查 DB 給答案。
+   */
+  effective_video: string | null;
   /** 'culture' | 'product' */
   content_type: string;
   status: string;
@@ -139,9 +153,16 @@ function toLocalInput(iso: string | null): string {
  *    遠超 500 上限 → 所有草稿都被標成「超標」且核准被擋。
  *    實測（scripts/probe-threads-text-limit.ts）：Threads 接受中文 500 字
  *    （1500 bytes）→ 上限是 500 個字元。
+ *
+ * ⭐ 2026-12-28 修正：原本寫成 `new TextEncoder().encode(s).length`
+ *    → **那還是 bytes！**（TextEncoder 產出 UTF-8 位元組）
+ *    → 中文貼文顯示「455 / 500 字元」，實際只有 179 字
+ *    → 差 2.5 倍，會誤判超標、把能發的貼文擋掉。
+ *    → 正確做法：`Array.from(s).length`（code points）
+ *      —— 與後端 `src/lib/social/text-length.ts` 的 charLength() 一致。
  */
 function charLen(s: string): number {
-  return new TextEncoder().encode(s).length;
+  return Array.from(s).length;
 }
 
 /**
@@ -149,8 +170,15 @@ function charLen(s: string): number {
  *
  * ⚠️ 規則必須與後端 queue.ts 的 buildMediaUrls() 一致：
  *    media_urls 照順序 → 再 append qr_code_url → 去重。
+ *
+ * ⭐ 2026-12-28：直接用後端算好的 `effective_images`
+ *    → 顯示跟實際發布**一定一致**（不會各算各的漂移）。
  */
 function effectiveImages(job: DraftJob): string[] {
+  // 後端已經算好（含 QR、去重、影片排除）→ 直接用
+  if (Array.isArray(job.effective_images)) return job.effective_images;
+
+  // 相容舊資料（沒有 effective_images 欄位時的 fallback）
   const list: string[] = [];
   const push = (u: string | null | undefined) => {
     if (u && u.trim() && !list.includes(u.trim())) list.push(u.trim());
@@ -192,9 +220,25 @@ function displayCaption(caption: string): string {
  *
  *    影片**不進配圖編輯**：Isaac 的要求是「如果是影片就不要用」→
  *    影片草稿在審核台不提供換圖／排序（Threads 輪播也只吃圖片）。
+ *
+ * ⭐ 2026-12-28：這是「只看副檔名」的快速判斷。
+ *    素材走 `/api/social/media/<id>`（**沒有副檔名**）→ 會誤判成圖片。
+ *    → 真正的影片判定請用後端給的 `job.effective_video`。
  */
 function isVideoUrl(url: string): boolean {
   return /\.(mp4|mov|m4v|webm)(\?|$)/i.test(url);
+}
+
+/**
+ * ⭐ 2026-12-28：這筆草稿的影片網址（後端查 DB 判定，可靠）。
+ *
+ * 優先用後端的 `effective_video`（它查了 `social_media_assets.mime_type`）
+ * → 沒有才退回副檔名判斷（相容舊資料）。
+ */
+function jobVideo(job: DraftJob): string | null {
+  if (job.effective_video) return job.effective_video;
+  if (job.media_url && isVideoUrl(job.media_url)) return job.media_url;
+  return null;
 }
 
 /** 從實際圖片清單拆出「輪播圖」與「QR」（QR 永遠是最後一張）。 */
@@ -243,6 +287,38 @@ export default function SocialDraftsPage() {
   >([]);
   /** 正在挑素材的草稿 id */
   const [pickingAssetFor, setPickingAssetFor] = useState<number | null>(null);
+  /**
+   * ⭐ 2026-12-27：正在挑素材的**群組** id。
+   *
+   * 群組模式下，選一張圖要同時套用到群組內所有平台的主貼
+   * （三平台本來就是同一則內容 → 配圖應該一致）。
+   *
+   * ⚠️ 2026-12-28：這個 state 之前**宣告了但從沒被用到**
+   *    → 群組卡片沒有任何媒體編輯 UI → Isaac 沒辦法在群組模式下加圖。
+   *    → 現在真的接上（見下方 applyAssetToGroup / 群組卡片的媒體區塊）。
+   */
+  const [pickingAssetForGroup, setPickingAssetForGroup] = useState<
+    string | null
+  >(null);
+
+  /**
+   * ⭐ 2026-12-28：群組的媒體編輯狀態（未儲存）。
+   *
+   * 為什麼要獨立一份（不直接用 edits[job.id]）：
+   *   群組是一次改三個平台 → 一份狀態、一次儲存（呼叫群組媒體 API）
+   *   → 不會三個平台的配圖各自漂移。
+   */
+  const [groupEdits, setGroupEdits] = useState<
+    Record<string, { images: string[]; qr: string | null; video: string | null }>
+  >({});
+  /** 正在上傳的群組 id */
+  const [uploadingGroupId, setUploadingGroupId] = useState<string | null>(null);
+  /** 正在儲存群組媒體的群組 id */
+  const [savingGroupId, setSavingGroupId] = useState<string | null>(null);
+  /** 群組的檔案選擇框 */
+  const groupFileInputs = useRef<
+    Record<string, HTMLInputElement | null>
+  >({});
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -271,7 +347,8 @@ export default function SocialDraftsPage() {
           images,
           qr,
           // ⭐ 2026-12-26：影片獨立於配圖（影片不當配圖，但可替換／刪除）
-          video: j.media_url && isVideoUrl(j.media_url) ? j.media_url : null,
+          // ⭐ 2026-12-28：用後端查 DB 的判定（素材網址沒有副檔名）
+          video: jobVideo(j),
         };
       }
       setEdits(nextEdits);
@@ -430,9 +507,14 @@ export default function SocialDraftsPage() {
       const chars = Math.max(
         ...members.map((j) => charLen(displayCaption(j.caption)))
       );
+      // ⭐ 2026-12-28：媒體張數要含 QR（QR 是最後一張圖，真的會發出去）
+      //    且優先用群組的編輯狀態（未儲存時也要即時顯示）
+      const gGe = groupEdits[g.groupId];
       const images = Math.max(
-        ...members.map(
-          (j) => edits[j.id]?.images.length ?? j.media_urls.length ?? 0
+        ...members.map((j) =>
+          gGe
+            ? gGe.images.length + (gGe.qr ? 1 : 0)
+            : effectiveImages(j).length
         )
       );
 
@@ -457,7 +539,7 @@ export default function SocialDraftsPage() {
     }
 
     return out;
-  }, [groups.groupList, groupSelection, edits]);
+  }, [groups.groupList, groupSelection, edits, groupEdits]);
 
   /** ⭐ 2026-12-27：切換群組裡某個平台的勾選 */
   const toggleGroupPlatform = (groupId: string, platform: string) => {
@@ -533,6 +615,160 @@ export default function SocialDraftsPage() {
       return { ...prev, [jobId]: { ...cur, images } };
     });
     setPickingAssetFor(null);
+  };
+
+  /**
+   * ⭐ 2026-12-28：群組**伺服器版本**的媒體（沒未儲存修改時的現況）。
+   */
+  const groupServerMedia = (
+    groupId: string
+  ): { images: string[]; qr: string | null; video: string | null } | null => {
+    const g = groups.groupList.find((x) => x.groupId === groupId);
+    const baseJob = g?.jobs.find((j) => !j.reply_to_job_id);
+    if (!baseJob) return null;
+    const { images, qr } = splitImages(baseJob);
+    return { images, qr, video: jobVideo(baseJob) };
+  };
+
+  /**
+   * ⭐ 2026-12-28：群組目前的媒體狀態。
+   *
+   * `groupEdits` 只存「**未儲存**的修改」→ 沒有修改時要從伺服器版本推導。
+   *
+   * ⚠️ 這個 helper 是必要的：
+   *    「從素材庫選」／「+ 新增配圖」是群組**第一次**動媒體的入口
+   *    → 那時候 groupEdits 還是空的 → 直接改 prev[groupId] 會變成 no-op
+   *    → 按了沒反應（這就是 Isaac 說的「貼文沒法加圖片/影片」）。
+   *
+   * @param dirtyState 呼叫端正在更新的那份未儲存狀態（避免用到過期的 closure）
+   */
+  const groupMediaState = (
+    groupId: string,
+    dirtyState?: { images: string[]; qr: string | null; video: string | null }
+  ): { images: string[]; qr: string | null; video: string | null } | null => {
+    const dirty = dirtyState ?? groupEdits[groupId];
+    if (dirty) return dirty;
+    return groupServerMedia(groupId);
+  };
+
+  /**
+   * ⭐ 2026-12-28：從素材庫挑一張圖，套用到**整個群組**。
+   *
+   * 群組模式下，選一張圖要同時套用到群組內所有平台的主貼
+   * （三平台本來就是同一則內容 → 配圖應該一致）。
+   */
+  const applyAssetToGroup = (
+    groupId: string,
+    url: string,
+    mode: 'replace' | 'append'
+  ) => {
+    // ⚠️ 用 groupMediaState() 取現況（含伺服器版本），不能只讀 groupEdits
+    const cur = groupMediaState(groupId);
+    if (!cur) return;
+    const images = mode === 'replace' ? [url] : [...cur.images, url];
+    setGroupEdits((prev) => ({ ...prev, [groupId]: { ...cur, images } }));
+    setPickingAssetForGroup(null);
+  };
+
+  /**
+   * ⭐ 2026-12-28：儲存群組的媒體（配圖 / QR / 影片）。
+   *
+   * 呼叫 `PATCH /api/social/publish/group/<groupId>/media`
+   * → 後端一次套用到群組內所有 draft 的主貼（回覆鏈不參與）。
+   */
+  const saveGroupMedia = async (groupId: string) => {
+    const e = groupEdits[groupId];
+    if (!e) return;
+    setSavingGroupId(groupId);
+    setError(null);
+    try {
+      const r = await fetch(`/api/social/publish/group/${groupId}/media`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          media_urls: e.images,
+          qr_code_url: e.qr,
+          ...(e.video
+            ? { media_url: e.video }
+            : { remove_media_url: true }),
+        }),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '儲存群組媒體失敗');
+
+      setGroupEdits((prev) => {
+        const next = { ...prev };
+        delete next[groupId];
+        return next;
+      });
+      await load();
+      alert(`✓ 已更新群組 ${groupId} 的媒體（${data.updated} 個平台）`);
+    } catch (err: any) {
+      setError(err.message || '儲存群組媒體失敗');
+    } finally {
+      setSavingGroupId(null);
+    }
+  };
+
+  /**
+   * ⭐ 2026-12-28：群組的上傳（圖片 / 影片）。
+   *
+   * 走同一個上傳 API（/admin/api/social/upload）→ 拿到素材網址
+   * → 放進群組的編輯狀態（還沒寫進 DB → 要按「儲存」）。
+   */
+  const uploadGroupMedia = async (
+    groupId: string,
+    file: File,
+    target: { kind: 'carousel'; index: number } | { kind: 'qr' } | { kind: 'video' }
+  ) => {
+    setUploadingGroupId(groupId);
+    setError(null);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const r = await fetch('/admin/api/social/upload', {
+        method: 'POST',
+        body: fd,
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '上傳失敗');
+
+      setGroupEdits((prev) => {
+        // ⚠️ 用 prev 裡的未儲存狀態（避免用到過期 closure 的 groupEdits）
+        //    → 第一次上傳時 prev 還是空的 → 退回伺服器版本
+        const cur = groupMediaState(groupId, prev[groupId]);
+        if (!cur) return prev;
+        if (target.kind === 'qr') {
+          return { ...prev, [groupId]: { ...cur, qr: data.url } };
+        }
+        if (target.kind === 'video') {
+          return { ...prev, [groupId]: { ...cur, video: data.url } };
+        }
+        const images = [...cur.images];
+        if (target.index < 0 || target.index >= images.length) {
+          images.push(data.url);
+        } else {
+          images[target.index] = data.url;
+        }
+        return { ...prev, [groupId]: { ...cur, images } };
+      });
+    } catch (err: any) {
+      setError(err.message || '上傳失敗');
+    } finally {
+      setUploadingGroupId(null);
+    }
+  };
+
+  /** 觸發群組的檔案選擇框 */
+  const pickGroupFile = (
+    groupId: string,
+    target: { kind: 'carousel'; index: number } | { kind: 'qr' } | { kind: 'video' }
+  ) => {
+    const input = groupFileInputs.current[groupId];
+    if (!input) return;
+    input.dataset.target = JSON.stringify(target);
+    input.value = '';
+    input.click();
   };
 
   useEffect(() => {
@@ -633,8 +869,7 @@ export default function SocialDraftsPage() {
       if (e.images.length !== images.length) return true;
       if (e.images.some((u, i) => u !== images[i])) return true;
       // ⭐ 影片變動也算未儲存
-      const serverVideo =
-        job.media_url && isVideoUrl(job.media_url) ? job.media_url : null;
+      const serverVideo = jobVideo(job);
       return (e.video ?? null) !== serverVideo;
     },
     [edits]
@@ -666,7 +901,7 @@ export default function SocialDraftsPage() {
           // ⭐ 影片：有值 → 換成新影片；null 且原本有 → 明確要求移除
           ...(e.video
             ? { media_url: e.video }
-            : job.media_url && isVideoUrl(job.media_url)
+            : jobVideo(job)
               ? { remove_media_url: true }
               : {}),
         }),
@@ -1056,6 +1291,314 @@ export default function SocialDraftsPage() {
                       })}
                     </div>
 
+                    {/* ── ⭐ 2026-12-28：群組媒體編輯（三平台共用一份配圖）──
+                     *
+                     * 為什麼需要這個區塊
+                     * ------------------
+                     * Isaac：「貼文沒法加圖片/影片」
+                     *
+                     * 實測：審核台的**群組卡片**（三平台勾選那張）
+                     *   原本完全沒有媒體編輯 UI
+                     *   → 單篇卡片有「+ 新增配圖 / 🗂 從素材庫選 / 上傳影片 / 儲存修改」
+                     *   → 群組卡片一個都沒有
+                     *   → 48 筆待處理草稿裡有 29 筆在群組裡 → 全部沒辦法加圖。
+                     *
+                     * → 現在群組也有完整的媒體編輯（一次套用到三個平台）。
+                     */}
+                    {(() => {
+                      // 群組的媒體現況：取第一個主貼（有編輯狀態就用編輯狀態）
+                      const baseJob = mainJobs[0];
+                      if (!baseJob) return null;
+
+                      const ge = groupEdits[g.groupId];
+                      // ⚠️ effectiveImages() **已經包含 QR**（後端算好的完整清單）
+                      //    → 這裡要用 splitImages() 拆開，否則 QR 會被算兩次。
+                      const baseSplit = splitImages(baseJob);
+                      const gImages = ge ? ge.images : baseSplit.images;
+                      const gQr = ge ? ge.qr : baseSplit.qr;
+                      const gVideo = ge ? ge.video : jobVideo(baseJob);
+                      const gDirty = !!ge;
+                      const gUploading = uploadingGroupId === g.groupId;
+                      const gSaving = savingGroupId === g.groupId;
+                      const gHasApproved = mainJobs.some(
+                        (j) => j.status === 'approved'
+                      );
+
+                      return (
+                        <div className="mb-3 rounded border border-indigo-200 bg-white p-3">
+                          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-medium text-gray-700">
+                              配圖（{gImages.length + (gQr ? 1 : 0)} 張，依序發布 · 三平台共用）
+                            </span>
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                onClick={() =>
+                                  pickGroupFile(g.groupId, {
+                                    kind: 'carousel',
+                                    index: -1,
+                                  })
+                                }
+                                disabled={gUploading || gHasApproved}
+                                className="rounded border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                              >
+                                + 新增配圖
+                              </button>
+                              <button
+                                onClick={() =>
+                                  setPickingAssetForGroup(
+                                    pickingAssetForGroup === g.groupId
+                                      ? null
+                                      : g.groupId
+                                  )
+                                }
+                                disabled={gHasApproved}
+                                className="rounded border border-indigo-300 bg-indigo-50 px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                              >
+                                🗂 從素材庫選
+                              </button>
+                              <button
+                                onClick={() =>
+                                  pickGroupFile(g.groupId, { kind: 'video' })
+                                }
+                                disabled={gUploading || gHasApproved}
+                                className="rounded border border-purple-300 bg-purple-50 px-2 py-1 text-xs font-medium text-purple-800 hover:bg-purple-100 disabled:opacity-50"
+                              >
+                                {gVideo ? '替換影片' : '+ 上傳影片'}
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* ── 素材庫面板（群組版）── */}
+                          {pickingAssetForGroup === g.groupId && (
+                            <div className="mb-3 rounded border border-indigo-200 bg-indigo-50/50 p-3">
+                              <div className="mb-2 flex items-center justify-between text-xs">
+                                <span className="font-medium text-indigo-900">
+                                  素材庫（{assets.length} 張已上傳的圖片）
+                                </span>
+                                <button
+                                  onClick={() => setPickingAssetForGroup(null)}
+                                  className="rounded border border-gray-300 bg-white px-2 py-0.5 text-xs text-gray-600"
+                                >
+                                  關閉
+                                </button>
+                              </div>
+                              {assets.length === 0 ? (
+                                <p className="text-xs text-gray-500">
+                                  素材庫是空的 —— 先上傳圖片，或按「+ 新增配圖」上傳。
+                                </p>
+                              ) : (
+                                <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
+                                  {assets.map((a) => (
+                                    <div
+                                      key={`${a.source}-${a.id}-${a.filename}`}
+                                      className="group relative"
+                                    >
+                                      <img
+                                        src={a.url}
+                                        alt={a.filename}
+                                        className="h-20 w-full rounded border border-gray-200 bg-white object-cover"
+                                      />
+                                      {a.source === 'static' && (
+                                        <span className="absolute left-1 top-1 rounded bg-black/60 px-1 text-[8px] text-white">
+                                          靜態
+                                        </span>
+                                      )}
+                                      <div className="mt-1 flex gap-1">
+                                        <button
+                                          onClick={() =>
+                                            applyAssetToGroup(
+                                              g.groupId,
+                                              a.url,
+                                              'replace'
+                                            )
+                                          }
+                                          className="flex-1 rounded bg-indigo-600 px-1 py-0.5 text-[10px] font-medium text-white hover:bg-indigo-700"
+                                          title="取代全部配圖"
+                                        >
+                                          取代
+                                        </button>
+                                        <button
+                                          onClick={() =>
+                                            applyAssetToGroup(
+                                              g.groupId,
+                                              a.url,
+                                              'append'
+                                            )
+                                          }
+                                          className="flex-1 rounded border border-indigo-300 bg-white px-1 py-0.5 text-[10px] font-medium text-indigo-700 hover:bg-indigo-50"
+                                          title="加到最後"
+                                        >
+                                          加圖
+                                        </button>
+                                      </div>
+                                      <p
+                                        className="mt-0.5 truncate text-[9px] text-gray-400"
+                                        title={a.filename}
+                                      >
+                                        {a.filename}
+                                      </p>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* ── 配圖縮圖列 ── */}
+                          {gImages.length === 0 && !gQr && !gVideo ? (
+                            <p className="rounded border border-dashed border-gray-300 p-3 text-center text-xs text-gray-500">
+                              沒有配圖（純文字貼文）
+                            </p>
+                          ) : (
+                            <div className="mb-2 flex flex-wrap gap-2">
+                              {gImages.map((u, i) => (
+                                <div
+                                  key={`${u}-${i}`}
+                                  className="relative h-16 w-16 overflow-hidden rounded border border-gray-200 bg-gray-50"
+                                >
+                                  <img
+                                    src={u}
+                                    alt={`配圖 ${i + 1}`}
+                                    className="h-full w-full object-cover"
+                                  />
+                                  <span className="absolute left-0 top-0 rounded-br bg-black/60 px-1 text-[9px] text-white">
+                                    {i + 1}
+                                  </span>
+                                  <button
+                                    onClick={() =>
+                                      setGroupEdits((prev) => {
+                                        // ⚠️ 退回伺服器版本（第一次點 ✕ 時 prev 還是空的）
+                                        const cur = groupMediaState(
+                                          g.groupId,
+                                          prev[g.groupId]
+                                        );
+                                        if (!cur) return prev;
+                                        return {
+                                          ...prev,
+                                          [g.groupId]: {
+                                            ...cur,
+                                            images: cur.images.filter(
+                                              (_, x) => x !== i
+                                            ),
+                                          },
+                                        };
+                                      })
+                                    }
+                                    className="absolute right-0 top-0 rounded-bl bg-red-500 px-1 text-[10px] font-bold text-white"
+                                    title="移除這張"
+                                  >
+                                    ✕
+                                  </button>
+                                </div>
+                              ))}
+                              {gQr && (
+                                <div
+                                  className="relative h-16 w-16 overflow-hidden rounded border border-amber-300 bg-amber-50"
+                                  title="賣場 QR Code（最後一張）"
+                                >
+                                  <img
+                                    src={gQr}
+                                    alt="QR Code"
+                                    className="h-full w-full object-cover"
+                                  />
+                                  <span className="absolute left-0 top-0 rounded-br bg-amber-500 px-1 text-[9px] font-bold text-white">
+                                    QR
+                                  </span>
+                                  <button
+                                    onClick={() =>
+                                      setGroupEdits((prev) => {
+                                        // ⚠️ 退回伺服器版本（第一次點 ✕ 時 prev 還是空的）
+                                        const cur = groupMediaState(
+                                          g.groupId,
+                                          prev[g.groupId]
+                                        );
+                                        if (!cur) return prev;
+                                        return {
+                                          ...prev,
+                                          [g.groupId]: {
+                                            ...cur,
+                                            qr: null,
+                                          },
+                                        };
+                                      })
+                                    }
+                                    className="absolute right-0 top-0 rounded-bl bg-red-500 px-1 text-[10px] font-bold text-white"
+                                    title="移除 QR"
+                                  >
+                                    ✕
+                                  </button>
+                                </div>
+                              )}
+                              {gVideo && (
+                                <div
+                                  className="relative h-16 w-16 overflow-hidden rounded border border-purple-300 bg-purple-50"
+                                  title="影片（不當配圖）"
+                                >
+                                  <video
+                                    src={gVideo}
+                                    className="h-full w-full object-cover"
+                                    muted
+                                    playsInline
+                                    preload="metadata"
+                                  />
+                                  <span className="absolute left-0 top-0 rounded-br bg-purple-500 px-1 text-[9px] font-bold text-white">
+                                    影片
+                                  </span>
+                                  <button
+                                    onClick={() =>
+                                      setGroupEdits((prev) => {
+                                        // ⚠️ 退回伺服器版本（第一次點 ✕ 時 prev 還是空的）
+                                        const cur = groupMediaState(
+                                          g.groupId,
+                                          prev[g.groupId]
+                                        );
+                                        if (!cur) return prev;
+                                        return {
+                                          ...prev,
+                                          [g.groupId]: {
+                                            ...cur,
+                                            video: null,
+                                          },
+                                        };
+                                      })
+                                    }
+                                    className="absolute right-0 top-0 rounded-bl bg-red-500 px-1 text-[10px] font-bold text-white"
+                                    title="移除影片"
+                                  >
+                                    ✕
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* ── 儲存群組媒體 ── */}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              onClick={() => saveGroupMedia(g.groupId)}
+                              disabled={!gDirty || gSaving || gHasApproved}
+                              className="rounded bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+                            >
+                              {gSaving ? '儲存中…' : '💾 儲存群組媒體'}
+                            </button>
+                            {gDirty && (
+                              <span className="rounded bg-orange-100 px-2 py-1 text-[10px] font-medium text-orange-800">
+                                有未儲存的媒體修改
+                              </span>
+                            )}
+                            {gHasApproved && (
+                              <span className="text-[10px] text-gray-500">
+                                部分平台已核准 → 不能再改媒體（避免核准內容與實際不符）
+                              </span>
+                            )}
+                            <span className="text-[10px] text-gray-500">
+                              儲存後三個平台的配圖會一起更新
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     {/* ── 共同限制檢查結果 ── */}
                     {constraint && (
                       <div
@@ -1134,7 +1677,12 @@ export default function SocialDraftsPage() {
                       const jc = charLen(displayCaption(j.caption));
                       const jLimit = PLATFORM_LIMIT[j.platform];
                       const jOver = jc > jLimit.maxChars;
-                      const jMedia = edits[j.id]?.images.length ?? j.media_urls.length;
+                      // ⭐ 2026-12-28：媒體張數要含 QR（QR 是最後一張圖）
+                      //    且優先用群組的編輯狀態（未儲存時也要即時顯示）
+                      const gGe = groupEdits[g.groupId];
+                      const jMedia = gGe
+                        ? gGe.images.length + (gGe.qr ? 1 : 0)
+                        : effectiveImages(j).length;
                       return (
                         <div
                           key={j.id}
@@ -1205,6 +1753,33 @@ export default function SocialDraftsPage() {
                       ))}
                     </div>
                   )}
+
+                  {/* ── ⭐ 2026-12-28：群組的隱藏檔案輸入 ── */}
+                  <input
+                    ref={(el) => {
+                      groupFileInputs.current[g.groupId] = el;
+                    }}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif,video/mp4"
+                    className="hidden"
+                    onChange={async (ev) => {
+                      const file = ev.target.files?.[0];
+                      const raw =
+                        groupFileInputs.current[g.groupId]?.dataset.target;
+                      ev.target.value = '';
+                      if (!file || !raw) return;
+                      let target:
+                        | { kind: 'carousel'; index: number }
+                        | { kind: 'qr' }
+                        | { kind: 'video' };
+                      try {
+                        target = JSON.parse(raw);
+                      } catch {
+                        return;
+                      }
+                      await uploadGroupMedia(g.groupId, file, target);
+                    }}
+                  />
                 </li>
               );
             })}
@@ -1489,7 +2064,7 @@ export default function SocialDraftsPage() {
                         </div>
                       ) : (
                         <p className="text-[11px] text-purple-700">
-                          {job.media_url && isVideoUrl(job.media_url)
+                          {jobVideo(job)
                             ? '這則原本有影片（已標記為待刪除，儲存後生效）'
                             : '這則草稿沒有影片'}
                         </p>

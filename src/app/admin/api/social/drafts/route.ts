@@ -28,6 +28,8 @@ import { isAdminAuthorized } from '@/lib/social/publish-auth';
 import { THREADS_TEXT_LIMIT } from '@/lib/social/publish-threads';
 // ⭐ 2026-12-26：文字長度計算（實測證實是 code points，不是 bytes）
 import { charLength } from '@/lib/social/text-length';
+// ⭐ 2026-12-28：草稿媒體的單一事實來源（含 QR 附加 + 影片判定）
+import { resolveJobMedia } from '@/lib/social/job-media';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -73,34 +75,50 @@ export async function GET(request: NextRequest) {
     ];
 
     // 顯示用的精簡欄位（不帶 token 之類的敏感資料 —— job 表本來就沒有）
-    const jobs = draft.map((j) => ({
-      id: j.id,
-      platform: j.platform,
-      target_account_id: j.target_account_id,
-      caption: j.caption ?? '',
-      /** 實際會發出去的字元數（已剝掉排程 marker） */
-      caption_chars: captionChars(j.caption ?? ''),
-      /** 該平台的文字上限（字元），0 = 不限 */
-      text_limit: j.platform === 'threads' ? THREADS_TEXT_LIMIT : 2200,
-      /** ⭐ 2026-12-26：回覆鏈資訊（reply = 自回串） */
-      reply_to_job_id: j.reply_to_job_id ?? null,
-      reply_after_seconds: j.reply_after_seconds ?? null,
-      reply_style: j.reply_style ?? null,
-      media_url: j.media_url ?? null,
-      media_path: j.media_path ?? null,
-      /** ⭐ 多圖輪播（順序 = 輪播順序） */
-      media_urls: Array.isArray(j.media_urls) ? j.media_urls : [],
-      /** ⭐ 賣場 QR Code（產品篇最後一張） */
-      qr_code_url: j.qr_code_url ?? null,
-      /** ⭐ 'culture' | 'product' */
-      content_type: j.content_type ?? 'product',
-      /** ⭐ 2026-12-27：內容群組 id（同一則內容的三平台共用 → 審核台合成一張卡片） */
-      content_group_id: j.content_group_id ?? null,
-      status: j.status,
-      scheduled_for: j.scheduled_for,
-      created_at: j.created_at,
-      last_error: j.last_error ?? null,
-    }));
+    const jobs = await Promise.all(
+      draft.map(async (j) => {
+        // ⭐ 2026-12-28：解析「實際會發出去的媒體」
+        //   （media_urls + qr_code_url，影片另外判定）
+        const media = await resolveJobMedia(j);
+
+        return {
+          id: j.id,
+          platform: j.platform,
+          target_account_id: j.target_account_id,
+          caption: j.caption ?? '',
+          /** 實際會發出去的字元數（已剝掉排程 marker） */
+          caption_chars: captionChars(j.caption ?? ''),
+          /** 該平台的文字上限（字元），0 = 不限 */
+          text_limit:
+            j.platform === 'threads' ? THREADS_TEXT_LIMIT : 2200,
+          /** ⭐ 2026-12-26：回覆鏈資訊（reply = 自回串） */
+          reply_to_job_id: j.reply_to_job_id ?? null,
+          reply_after_seconds: j.reply_after_seconds ?? null,
+          reply_style: j.reply_style ?? null,
+          media_url: j.media_url ?? null,
+          media_path: j.media_path ?? null,
+          /** ⭐ 多圖輪播（順序 = 輪播順序） */
+          media_urls: Array.isArray(j.media_urls) ? j.media_urls : [],
+          /** ⭐ 賣場 QR Code（產品篇最後一張） */
+          qr_code_url: j.qr_code_url ?? null,
+          /**
+           * ⭐ 2026-12-28：實際會發出去的**圖片**清單（含 QR，最後一張）。
+           *   前端直接用這個顯示 → 不用自己重算 → 不會跟 dispatcher 漂移。
+           */
+          effective_images: media.images,
+          /** ⭐ 2026-12-28：影片（不是圖片） */
+          effective_video: media.video,
+          /** ⭐ 'culture' | 'product' */
+          content_type: j.content_type ?? 'product',
+          /** ⭐ 2026-12-27：內容群組 id（同一則內容的三平台共用 → 審核台合成一張卡片） */
+          content_group_id: j.content_group_id ?? null,
+          status: j.status,
+          scheduled_for: j.scheduled_for,
+          created_at: j.created_at,
+          last_error: j.last_error ?? null,
+        };
+      })
+    );
 
     return Response.json({
       ok: true,
