@@ -250,6 +250,27 @@ function splitImages(job: DraftJob): { images: string[]; qr: string | null } {
   return { images: all, qr: job.qr_code_url };
 }
 
+/**
+ * ⭐ 2026-12-28：素材庫裡的素材是不是**影片**。
+ *
+ * ⚠️ 素材庫（`social_media_assets`）圖片與影片**混在同一張表**
+ *    → 用 `<img src="....mp4">` 會是空白方塊
+ *    → 而且影片不能被選來當配圖（Threads 輪播只吃圖片）。
+ *
+ * 判定順序：mime_type → 副檔名（相容沒有 mime_type 的舊資料）。
+ */
+function isVideoAsset(a: {
+  mime_type?: string;
+  filename?: string;
+  url?: string;
+}): boolean {
+  const mime = (a.mime_type ?? '').toLowerCase();
+  if (mime.startsWith('video/')) return true;
+  if (mime.startsWith('image/')) return false;
+  const name = a.filename ?? a.url ?? '';
+  return /\.(mp4|mov|m4v|webm)(\?|$)/i.test(name);
+}
+
 export default function SocialDraftsPage() {
   const [jobs, setJobs] = useState<DraftJob[]>([]);
   const [loading, setLoading] = useState(true);
@@ -283,6 +304,14 @@ export default function SocialDraftsPage() {
       size_bytes: number;
       /** 'library' = 素材庫（DB，runtime 可寫）/ 'static' = 靜態素材（public/threads/） */
       source?: string;
+      /**
+       * ⭐ 2026-12-28：素材的 MIME type。
+       *
+       * ⚠️ 素材庫裡**可能混有影片**（`social_media_assets` 存 image 與 video 兩種）
+       *    → 影片要用 `<video>` 顯示，不能用 `<img>`（會是空白方塊）
+       *    → 而且影片**不能被選來當配圖**（輪播只吃圖片）。
+       */
+      mime_type?: string;
     }>
   >([]);
   /** 正在挑素材的草稿 id */
@@ -1388,22 +1417,67 @@ export default function SocialDraftsPage() {
                                 </p>
                               ) : (
                                 <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
-                                  {assets.map((a) => (
+                                  {assets.map((a) => {
+                                    // ⚠️ 2026-12-28：素材庫混有影片
+                                    //    → 影片用 <video> 顯示（<img src=mp4> 是空白方塊）
+                                    //    → 影片不能被選來當配圖（輪播只吃圖片）
+                                    const isVid = isVideoAsset(a);
+                                    return (
                                     <div
                                       key={`${a.source}-${a.id}-${a.filename}`}
                                       className="group relative"
                                     >
-                                      <img
-                                        src={a.url}
-                                        alt={a.filename}
-                                        className="h-20 w-full rounded border border-gray-200 bg-white object-cover"
-                                      />
+                                      {isVid ? (
+                                        <video
+                                          src={a.url}
+                                          className="h-20 w-full rounded border border-gray-200 bg-white object-cover"
+                                          muted
+                                          playsInline
+                                          preload="metadata"
+                                        />
+                                      ) : (
+                                        <img
+                                          src={a.url}
+                                          alt={a.filename}
+                                          className="h-20 w-full rounded border border-gray-200 bg-white object-cover"
+                                        />
+                                      )}
                                       {a.source === 'static' && (
                                         <span className="absolute left-1 top-1 rounded bg-black/60 px-1 text-[8px] text-white">
                                           靜態
                                         </span>
                                       )}
+                                      {isVid && (
+                                        <span className="absolute right-1 top-1 rounded bg-purple-600 px-1 text-[8px] text-white">
+                                          影片
+                                        </span>
+                                      )}
                                       <div className="mt-1 flex gap-1">
+                                        {isVid ? (
+                                          <button
+                                            onClick={() => {
+                                              // 影片不是配圖 → 只能設為「影片本身」
+                                              const cur = groupMediaState(
+                                                g.groupId,
+                                                groupEdits[g.groupId]
+                                              );
+                                              if (!cur) return;
+                                              setGroupEdits((prev) => ({
+                                                ...prev,
+                                                [g.groupId]: {
+                                                  ...cur,
+                                                  video: a.url,
+                                                },
+                                              }));
+                                              setPickingAssetForGroup(null);
+                                            }}
+                                            className="flex-1 rounded bg-purple-600 px-1 py-0.5 text-[10px] font-medium text-white hover:bg-purple-700"
+                                            title="設為影片（不是配圖）"
+                                          >
+                                            設為影片
+                                          </button>
+                                        ) : (
+                                          <>
                                         <button
                                           onClick={() =>
                                             applyAssetToGroup(
@@ -1430,6 +1504,8 @@ export default function SocialDraftsPage() {
                                         >
                                           加圖
                                         </button>
+                                          </>
+                                        )}
                                       </div>
                                       <p
                                         className="mt-0.5 truncate text-[9px] text-gray-400"
@@ -1438,7 +1514,8 @@ export default function SocialDraftsPage() {
                                         {a.filename}
                                       </p>
                                     </div>
-                                  ))}
+                                    );
+                                  })}
                                 </div>
                               )}
                             </div>
@@ -1962,33 +2039,74 @@ export default function SocialDraftsPage() {
                           </p>
                         ) : (
                           <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
-                            {assets.map((a) => (
+                            {assets.map((a) => {
+                              // ⚠️ 2026-12-28：素材庫混有影片
+                              //    → 影片用 <video> 顯示（<img src=mp4> 是空白方塊）
+                              //    → 影片不能被選來當配圖（輪播只吃圖片）
+                              const isVid = isVideoAsset(a);
+                              return (
                               <div key={`${a.source}-${a.id}-${a.filename}`} className="group relative">
-                                <img
-                                  src={a.url}
-                                  alt={a.filename}
-                                  className="h-20 w-full rounded border border-gray-200 bg-white object-cover"
-                                />
+                                {isVid ? (
+                                  <video
+                                    src={a.url}
+                                    className="h-20 w-full rounded border border-gray-200 bg-white object-cover"
+                                    muted
+                                    playsInline
+                                    preload="metadata"
+                                  />
+                                ) : (
+                                  <img
+                                    src={a.url}
+                                    alt={a.filename}
+                                    className="h-20 w-full rounded border border-gray-200 bg-white object-cover"
+                                  />
+                                )}
                                 {a.source === 'static' && (
                                   <span className="absolute left-1 top-1 rounded bg-black/60 px-1 text-[8px] text-white">
                                     靜態
                                   </span>
                                 )}
+                                {isVid && (
+                                  <span className="absolute right-1 top-1 rounded bg-purple-600 px-1 text-[8px] text-white">
+                                    影片
+                                  </span>
+                                )}
                                 <div className="mt-1 flex gap-1">
-                                  <button
-                                    onClick={() => applyAsset(job.id, a.url, 'replace')}
-                                    className="flex-1 rounded bg-indigo-600 px-1 py-0.5 text-[10px] font-medium text-white hover:bg-indigo-700"
-                                    title="取代全部配圖"
-                                  >
-                                    取代
-                                  </button>
-                                  <button
-                                    onClick={() => applyAsset(job.id, a.url, 'append')}
-                                    className="flex-1 rounded border border-indigo-300 bg-white px-1 py-0.5 text-[10px] font-medium text-indigo-700 hover:bg-indigo-50"
-                                    title="加到最後"
-                                  >
-                                    加圖
-                                  </button>
+                                  {isVid ? (
+                                    <button
+                                      onClick={() => {
+                                        // 影片不是配圖 → 只能設為「影片本身」
+                                        const cur = edits[job.id];
+                                        if (!cur) return;
+                                        setEdits((prev) => ({
+                                          ...prev,
+                                          [job.id]: { ...cur, video: a.url },
+                                        }));
+                                        setPickingAssetFor(null);
+                                      }}
+                                      className="flex-1 rounded bg-purple-600 px-1 py-0.5 text-[10px] font-medium text-white hover:bg-purple-700"
+                                      title="設為影片（不是配圖）"
+                                    >
+                                      設為影片
+                                    </button>
+                                  ) : (
+                                    <>
+                                      <button
+                                        onClick={() => applyAsset(job.id, a.url, 'replace')}
+                                        className="flex-1 rounded bg-indigo-600 px-1 py-0.5 text-[10px] font-medium text-white hover:bg-indigo-700"
+                                        title="取代全部配圖"
+                                      >
+                                        取代
+                                      </button>
+                                      <button
+                                        onClick={() => applyAsset(job.id, a.url, 'append')}
+                                        className="flex-1 rounded border border-indigo-300 bg-white px-1 py-0.5 text-[10px] font-medium text-indigo-700 hover:bg-indigo-50"
+                                        title="加到最後"
+                                      >
+                                        加圖
+                                      </button>
+                                    </>
+                                  )}
                                 </div>
                                 <p
                                   className="mt-0.5 truncate text-[9px] text-gray-400"
@@ -1997,7 +2115,8 @@ export default function SocialDraftsPage() {
                                   {a.filename}
                                 </p>
                               </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         )}
                         <p className="mt-2 text-[10px] text-gray-500">
