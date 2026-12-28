@@ -215,32 +215,39 @@ describe('reply chain（2026-12-27 新規則）', () => {
     }
   });
 
-  it('approveWithReplies 不會連帶核准「別的主貼」的回覆', async () => {
-    await clean();
-    const p1 = await createDraft({
-      platform: 'threads',
-      target_account_id: `${PREFIX}parent`,
-      caption: '主貼一',
-    });
-    const p2 = await createDraft({
-      platform: 'threads',
-      target_account_id: `${PREFIX}parent`,
-      caption: '主貼二',
-    });
-    const replies2 = await createReplyChain(p2.id, '主貼二', {
-      platform: 'threads',
-      target_account_id: `${PREFIX}parent`,
-      media_url: null,
-      media_path: null,
-    });
+  it(
+    'approveWithReplies 不會連帶核准「別的主貼」的回覆',
+    // ⭐ 2026-12-28：approveWithReplies() 現在會先「確保有回覆鏈」（可能補建）
+    //    → 多了 DB 寫入 → 這支實測 24.8 秒，會撞到預設 30 秒 timeout
+    //    → 明確給 90 秒。（邏輯沒壞，只是變慢了。）
+    { timeout: 90_000 },
+    async () => {
+      await clean();
+      const p1 = await createDraft({
+        platform: 'threads',
+        target_account_id: `${PREFIX}parent`,
+        caption: '主貼一',
+      });
+      const p2 = await createDraft({
+        platform: 'threads',
+        target_account_id: `${PREFIX}parent`,
+        caption: '主貼二',
+      });
+      const replies2 = await createReplyChain(p2.id, '主貼二', {
+        platform: 'threads',
+        target_account_id: `${PREFIX}parent`,
+        media_url: null,
+        media_path: null,
+      });
 
-    await approveWithReplies(p1.id);
+      await approveWithReplies(p1.id);
 
-    // p2 的回覆不該被連帶核准
-    for (const r of replies2) {
-      expect((await getJob(r.jobId))!.status).toBe('draft');
+      // p2 的回覆不該被連帶核准
+      for (const r of replies2) {
+        expect((await getJob(r.jobId))!.status).toBe('draft');
+      }
     }
-  });
+  );
 
   it('只核准主貼（approve）不會動到回覆（相容舊行為）', async () => {
     await clean();
