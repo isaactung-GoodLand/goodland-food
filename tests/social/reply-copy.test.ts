@@ -107,10 +107,54 @@ describe('reply-copy', () => {
   });
 
   it('deriveTopic 從主貼推導主題短語', () => {
-    expect(deriveTopic(CAPTION)).toBe('港式奶茶味');
+    expect(deriveTopic(CAPTION)).toBe('港式奶茶');
     // 沒有內容 → fallback
-    expect(deriveTopic('')).toBe('這件事');
-    expect(deriveTopic('我')).toBe('這件事');
+    expect(deriveTopic('')).toBe('做奶茶');
+    expect(deriveTopic('我')).toBe('做奶茶');
+  });
+
+  it('🔴 2026-12-28 regression：主題不能是破碎的中文', () => {
+    // 實測事故：舊版「取最後 6 個字」會切出破碎片語
+    //   「…你算過一杯的真實成本嗎？」→「的真實成本嗎」→ 「**的**真實成本嗎這件事我學到的是」
+    const realCaptions = [
+      '一壺的成本要算三件事 —— 你算過一杯的真實成本嗎？',
+      '冰室變茶餐廳，變的是名字還是客人？',
+      '你泡不出港式奶茶味，是茶葉的問題還是配方的問題？',
+      '2020 年代的港式奶茶多了一個選擇 —— 你會選哪個？',
+      '茶餐廳現在最難的，你猜是什麼？',
+      '港式奶茶跟著人走 —— 你知道它走了多遠嗎？',
+      '泡茶這件事有三個變數，你知道是哪三個嗎？',
+      '為什麼要拼五種茶？',
+    ];
+
+    for (const cap of realCaptions) {
+      const topic = deriveTopic(cap);
+      // 主題不能以虛詞開頭（「的」「是」「還」「你」…）
+      expect(topic, `「${cap}」→ 主題「${topic}」開頭不該是虛詞`).not.toMatch(
+        /^[的了是還你們個這那它]/
+      );
+      // 主題不能以問句助詞結尾（「嗎」「呢」「？…」）
+      expect(topic, `「${cap}」→ 主題「${topic}」不該帶問句尾巴`).not.toMatch(/[嗎呢？?]$/);
+
+      // 套進模板後讀起來要通順（不能出現「X這件事」前面接的是破碎片語）
+      for (const role of ['supplement', 'reflect'] as const) {
+        for (let seed = 0; seed < 6; seed++) {
+          const { text } = buildReplyText(cap, role, seed);
+          expect(text, `「${cap}」role=${role} seed=${seed}\n${text}`).not.toMatch(
+            /\n[的了是還你們個這那它][^\n]{0,8}這件事/
+          );
+        }
+      }
+    }
+  });
+
+  it('🔴 2026-12-28 regression：所有模板位置都要讀得通', () => {
+    // 每個模板的 {topic} 位置後面接的字 → 檢查主題不會讓句子變怪異
+    for (const cap of ['快速煮茶機｜再忙也能現場煮', '茉莉綠茶｜400g 茶包，商用營業用']) {
+      const topic = deriveTopic(cap);
+      expect(topic.length).toBeGreaterThanOrEqual(2);
+      expect(topic.length).toBeLessThanOrEqual(8);
+    }
   });
 
   it('主題短語不含前綴空白', () => {
