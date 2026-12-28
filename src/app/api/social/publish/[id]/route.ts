@@ -1,9 +1,11 @@
 /**
- * 編輯社群發布草稿
+ * 編輯社群發布草稿 ＋ 軟關閉（可個別刪除未核准的貼文）
  *
- * 路由:PATCH /api/social/publish/<id>
+ * 路由：
+ *   PATCH  /api/social/publish/<id>  → 改草稿內容
+ *   DELETE /api/social/publish/<id>  → 軟關閉（只 UPDATE，永不 DELETE 資料）
  *
- * body:{ caption?, media_urls?, qr_code_url?, media_url? }
+ * PATCH body:{ caption?, media_urls?, qr_code_url?, media_url? }
  *   - **只有出現在 body 的欄位才會被更新**（未出現 = 不改）
  *
  * ⚠️ 這裡**不會**發布任何東西，只改草稿內容。
@@ -14,6 +16,22 @@
  *   - 已 approved 的不能改 → 否則「實際發出去的」會與「核准時看到的」不一致
  *   - 文字超過平台上限時擋下（Threads 500 bytes），
  *     但**不靜默截斷** —— 截掉半句話的貼文比發不出去更糟。
+ *
+ * ── DELETE（軟關閉）─────────────────────────────
+ * ⭐ 2026-12-28 Isaac：「不核準的貼文也不能刪除, 請修改為可個別刪除」
+ *
+ * 原本審核台只有「退回」→ 退回後狀態變 rejected，
+ *   而 drafts API 只回 draft + approved → **被退回的貼文從畫面消失，
+ *   Isaac 再也找不到了**（想改內容重排都不行）。
+ *
+ * ⚠️ 甘田紅線：**一律 UPDATE + soft-close，禁止 DELETE 資料**
+ *    → status → 'deleted'，資料本體（caption / media / 簽章）完整保留。
+ *    → 用 HTTP DELETE 動詞只是表達「從佇列拿掉」。
+ *
+ * ⚠️ 哪些可以刪：
+ *    - draft / rejected / needs_review → 可刪（還沒真的送出去）
+ *    - approved → 可刪（= 取消排程 + 軟關閉；行事曆上顯示的就是這些）
+ *    - publishing / published → 不可刪（正在送／已經發出去的歷史）
  */
 
 import { NextRequest } from 'next/server';
@@ -21,6 +39,7 @@ import {
   buildMediaUrls,
   getJob,
   isVideoUrl,
+  softDeleteJob,
   stripDraftMarker,
   updateDraft,
 } from '@/lib/social/queue';
@@ -197,5 +216,46 @@ export async function PATCH(
   } catch (e) {
     console.error(`[social/publish] PATCH ${id} 失敗: ${String(e)}`);
     return Response.json({ error: String(e) }, { status: 409 });
+  }
+}
+
+/**
+ * ⭐ 2026-12-28：軟關閉一則貼文（可個別刪除未核准的貼文）。
+ *
+ * ⚠️ 只 UPDATE，不 DELETE 資料（甘田紅線）。
+ */
+export async function DELETE(
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  if (!(await isAdminAuthorized(request))) {
+    return Response.json({ error: 'unauthorized' }, { status: 401 });
+  }
+
+  const { id: idStr } = await params;
+  const id = Number.parseInt(idStr, 10);
+  if (!Number.isInteger(id) || id <= 0) {
+    return Response.json({ error: 'invalid id' }, { status: 400 });
+  }
+
+  let reason = '後台手動刪除';
+  try {
+    const body = (await request.json()) as { reason?: string };
+    if (typeof body.reason === 'string' && body.reason.trim()) {
+      reason = body.reason.trim();
+    }
+  } catch {
+    // 沒有 body → 用預設原因
+  }
+
+  try {
+    const result = await softDeleteJob(id, reason);
+    if (!result.ok) {
+      return Response.json({ error: result.reason }, { status: 409 });
+    }
+    return Response.json({ ok: true, id, reason });
+  } catch (e) {
+    console.error(`[social/publish] 軟關閉 ${id} 失敗: ${String(e)}`);
+    return Response.json({ error: String(e) }, { status: 500 });
   }
 }

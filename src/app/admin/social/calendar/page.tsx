@@ -59,6 +59,8 @@ const STATUS_STYLE: Record<string, string> = {
   publishing: 'bg-blue-50 text-blue-700 border-blue-200',
   published: 'bg-purple-50 text-purple-700 border-purple-200',
   needs_review: 'bg-amber-50 text-amber-800 border-amber-200',
+  // ⭐ 2026-12-28：軟關閉（已刪，資料保留）
+  deleted: 'bg-gray-100 text-gray-400 border-gray-200 line-through',
 };
 
 const STATUS_LABEL: Record<string, string> = {
@@ -68,6 +70,7 @@ const STATUS_LABEL: Record<string, string> = {
   publishing: '發送中',
   published: '已發布',
   needs_review: '待處理',
+  deleted: '已刪除',
 };
 
 const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
@@ -365,6 +368,48 @@ export default function SocialCalendarPage() {
     }
   };
 
+  /**
+   * ⭐ 2026-12-28 Isaac：「不核準的貼文也不能刪除, 請修改為可個別刪除」
+   *
+   * 行事曆上每一則貼文都要能個別刪。
+   *
+   * ⚠️ 只能刪「未核准的」：
+   *   - draft / rejected / needs_review → 可刪
+   *   - approved / publishing / published → 不可刪
+   *     （approved 可能已被 dispatcher 取走 → 刪了會讓「核准時看到的」
+   *      與「實際發出去的」對不上）
+   *
+   * ⚠️ 後端只 UPDATE（status → 'deleted'），資料保留（甘田紅線）。
+   */
+  const removeItem = async (it: CalendarItem) => {
+    if (
+      !confirm(
+        `刪除貼文 #${it.id}？\n\n${firstLine(it.caption, 50)}\n\n` +
+          `⚠️ 這只是把它從佇列移除（資料仍保留在 DB）。\n` +
+          `若已核准 → 同時取消它的排程。\n` +
+          `發布中／已發布的貼文不能刪。`
+      )
+    ) {
+      return;
+    }
+    setBusyId(it.id);
+    setError(null);
+    try {
+      const r = await fetch(`/api/social/publish/${it.id}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: '行事曆手動刪除' }),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '刪除失敗');
+      await load();
+    } catch (e: any) {
+      setError(e.message || '刪除失敗');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const prevMonth = () =>
     setMonth((m) => new Date(m.getFullYear(), m.getMonth() - 1, 1));
   const nextMonth = () =>
@@ -491,7 +536,7 @@ export default function SocialCalendarPage() {
                         {slot.entries.map(({ item: it, depth }) => (
                           <div
                             key={it.id}
-                            className={`rounded border px-1 py-0.5 text-[10px] leading-tight ${
+                            className={`group relative rounded border px-1 py-0.5 text-[10px] leading-tight ${
                               depth === 1
                                 ? 'ml-2 border-l-2 border-l-purple-300 border-gray-100 bg-purple-50/50 text-purple-900'
                                 : STATUS_STYLE[it.status] ??
@@ -515,6 +560,20 @@ export default function SocialCalendarPage() {
                                 {firstLine(it.caption, 12)}
                               </span>
                             </div>
+                            {/* ⭐ 2026-12-28 Isaac：「不核準的貼文也不能刪除, 請修改為可個別刪除」
+                             * → 每一則都能個別刪（滑鼠移上去才顯示，避免畫面太擠）
+                             * → 已發布的不讓刪（那是歷史）*/}
+                            {it.status !== 'published' &&
+                              it.status !== 'publishing' && (
+                                <button
+                                  onClick={() => removeItem(it)}
+                                  disabled={busyId === it.id}
+                                  title={`刪除 #${it.id}（資料仍保留在 DB）`}
+                                  className="absolute -right-1 -top-1 hidden h-4 w-4 items-center justify-center rounded-full border border-red-300 bg-white text-[9px] font-bold text-red-600 hover:bg-red-50 group-hover:flex disabled:opacity-50"
+                                >
+                                  ✕
+                                </button>
+                              )}
                           </div>
                         ))}
                       </div>
@@ -661,22 +720,36 @@ export default function SocialCalendarPage() {
                               : '純文字'}
                         </td>
                         <td className="px-2 py-1.5">
-                          {depth === 1 ? (
-                            /* ⭐ 自回覆的時間由主貼決定 → 不能改 */
-                            <span
-                              className="text-[10px] text-gray-400"
-                              title="自回覆時間由主貼發布時間決定"
-                            >
-                              隨主貼
-                            </span>
-                          ) : (
-                            <button
-                              onClick={() => startEdit(it)}
-                              className="rounded border border-gray-300 px-2 py-0.5 hover:bg-gray-50"
-                            >
-                              改時間
-                            </button>
-                          )}
+                          <div className="flex items-center gap-1">
+                            {depth === 1 ? (
+                              /* ⭐ 自回覆的時間由主貼決定 → 不能改 */
+                              <span
+                                className="text-[10px] text-gray-400"
+                                title="自回覆時間由主貼發布時間決定"
+                              >
+                                隨主貼
+                              </span>
+                            ) : (
+                              <button
+                                onClick={() => startEdit(it)}
+                                className="rounded border border-gray-300 px-2 py-0.5 hover:bg-gray-50"
+                              >
+                                改時間
+                              </button>
+                            )}
+                            {/* ⭐ 2026-12-28：可個別刪除（已發布的不讓刪）*/}
+                            {it.status !== 'published' &&
+                              it.status !== 'publishing' && (
+                                <button
+                                  onClick={() => removeItem(it)}
+                                  disabled={busyId === it.id}
+                                  title={`刪除 #${it.id}（資料仍保留在 DB）`}
+                                  className="rounded border border-red-300 px-2 py-0.5 text-red-600 hover:bg-red-50 disabled:opacity-50"
+                                >
+                                  刪除
+                                </button>
+                              )}
+                          </div>
                         </td>
                       </tr>
                     ))

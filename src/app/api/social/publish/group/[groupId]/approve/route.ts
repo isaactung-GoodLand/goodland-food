@@ -22,7 +22,7 @@
 import { NextRequest } from 'next/server';
 import {
   approveGroup,
-  approveWithReplies,
+  approveReplyChain,
   listGroupJobs,
   validateForApproval,
 } from '@/lib/social/queue';
@@ -78,13 +78,20 @@ export async function POST(
     const result = await approveGroup(groupId, platforms, scheduledFor);
 
     // ── 回覆鏈連帶核准 ──
-    // 主貼核准 → 它自己的自回覆鏈也要一起核准（見 queue.approveWithReplies）
+    // ⚠️ 2026-12-28 修正：這裡**只能**呼叫 approveReplyChain()，
+    //    不能呼叫 approveWithReplies()。
+    //
+    //    原因：approveGroup() 已經把主貼改成 approved，
+    //    → approveWithReplies() 會再呼叫 approve() → 主貼已是 approved
+    //    → approve() 的 WHERE 只撈 draft/rejected → 回傳 0 列 → throw
+    //    → 整個 route catch → 回 409 → 前端顯示紅色錯誤框
+    //    → 但**前面幾筆其實已經核准並排定成功了**
+    //    → Isaac 看到「核準沒成功，但排程已經有出現了」。
     let replyCount = 0;
     for (const r of result.results) {
       if (!r.ok) continue;
-      const job = jobs.find((j) => j.id === r.id);
-      if (!job) continue;
-      const { replyIds } = await approveWithReplies(r.id, scheduledFor);
+      // 只連帶核准**這一筆自己的**回覆鏈（不碰別的主貼）
+      const replyIds = await approveReplyChain(r.id);
       replyCount += replyIds.length;
     }
 

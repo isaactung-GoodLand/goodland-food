@@ -35,7 +35,9 @@ export type PublishStatus =
   | 'published'
   | 'failed'
   | 'needs_review'
-  | 'rejected';
+  | 'rejected'
+  // ⭐ 2026-12-28：軟關閉（可個別刪除未核准的貼文）—— 資料保留，只是從佇列移除
+  | 'deleted';
 
 export type SocialPlatform = 'facebook' | 'instagram' | 'threads';
 
@@ -47,6 +49,7 @@ export const PUBLISH_STATUSES: readonly PublishStatus[] = [
   'failed',
   'needs_review',
   'rejected',
+  'deleted',
 ];
 
 export const SOCIAL_PLATFORMS: readonly SocialPlatform[] = [
@@ -509,6 +512,37 @@ export async function approve(
 }
 
 /**
+ * ⭐ 2026-12-28：只核准主貼的**自回覆鏈**（不碰主貼本身）。
+ *
+ * 為什麼要拆開
+ * ------------
+ * 群組三平台一次核准時，`approveGroup()` 已經把主貼改成 approved。
+ * 路由接著呼叫 `approveWithReplies()` → 它會再呼叫 `approve()` → 主貼已是 approved
+ * → `approve()` 的 WHERE 只撈 draft/rejected → **回傳 0 列 → throw**
+ *   「無法核准:job 4727 不存在或狀態不為 draft/rejected」
+ * → 整個 route catch → 回 409 → 前端紅色錯誤框
+ * → 但**前面幾筆其實已經核准並排定成功了** → Isaac 看到
+ *    「核準沒成功，但排程已經有出現了」。
+ *
+ * → 所以把「核准回覆鏈」獨立出來，群組流程只呼叫它。
+ */
+export async function approveReplyChain(
+  mainJobId: number
+): Promise<number[]> {
+  await ensurePublishTable();
+  const { rows } = await pool.query(
+    `UPDATE social_publish_jobs
+        SET status = 'approved', approved_at = NOW(), updated_at = NOW(),
+            last_error = NULL
+      WHERE reply_to_job_id = $1
+        AND status = 'draft'
+      RETURNING id`,
+    [mainJobId]
+  );
+  return rows.map((r) => Number(r.id));
+}
+
+/**
  * ⭐ 2026-12-27：核准一則主貼時，**連帶核准它的回覆鏈**。
  *
  * 為什麼需要
@@ -529,24 +563,23 @@ export async function approve(
  * ⚠️ 只帶「主貼自己的」回覆鏈（reply_to_job_id = 這筆），
  *    不會連帶核准別的主貼的回覆。
  *
+ * ⭐ 2026-12-28 修正：已核准的 job 要**跳過**，不是丟錯。
+ *   （群組一次核准三平台時，其中一筆可能先前已核准 → 不該讓整批失敗）
+ *
  * @returns 被連帶核准的回覆 job id 陣列
  */
 export async function approveWithReplies(
   id: number,
   scheduledFor?: Date | null
-): Promise<{ job: PublishJob; replyIds: number[] }> {
-  const job = await approve(id, scheduledFor);
+): Promise<{ job: PublishJob; replyIds: number[]; alreadyApproved?: boolean }> {
+  // 先查狀態：已是 approved → 直接回傳（不再重複核准）
+  const existing = await getJob(id);
+  if (existing && existing.status === 'approved') {
+    return { job: existing, replyIds: [], alreadyApproved: true };
+  }
 
-  const { rows } = await pool.query(
-    `UPDATE social_publish_jobs
-        SET status = 'approved', approved_at = NOW(), updated_at = NOW(),
-            last_error = NULL
-      WHERE reply_to_job_id = $1
-        AND status = 'draft'
-      RETURNING id`,
-    [id]
-  );
-  const replyIds = rows.map((r) => Number(r.id));
+  const job = await approve(id, scheduledFor);
+  const replyIds = await approveReplyChain(id);
 
   return { job, replyIds };
 }
@@ -993,7 +1026,71 @@ export function validateForApproval(
 }
 
 /**
- * 退回草稿。只接受 draft / approved。
+ * ⭐ 2026-12-28 Isaac：「不核準的貼文也不能刪除, 請修改為可個別刪除」
+ *
+ * 為什麼需要
+ * ------------
+ * 原本只有 `reject()`（退回）→ 退回後的草稿還是 `status='rejected'`，
+ *   審核台的 API 只回 draft + approved → **被退回的貼文從畫面上消失，
+ *   Isaac 就再也找不到了**（想改內容重排都不行）。
+ *
+ * → 需要一個「從佇列移除」的動作。
+ *
+ * ⚠️ 甘田紅線：**只 UPDATE，永不 DELETE**
+ *    → 這裡把狀態改成 `deleted` + 寫 `last_error`（原因），
+ *      資料本體（caption / media / 簽章）完整保留 → 稽核軌跡完整。
+ *
+ * ⚠️ 哪些可以刪
+ *    - draft / rejected / needs_review → 可刪（還沒真的送出去）
+ *    - approved → **可刪**（= 取消排程 + 軟關閉）
+ *      行事曆上顯示的就是這些 → 一定要能個別刪
+ *      （dispatcher 只撈 status='approved' → 改成 deleted 就不會被送出）
+ *    - publishing / published → **不可刪**
+ *      （publishing = dispatcher 正在送、published = 已經發出去的歷史）
+ *
+ * @returns 成功 / 失敗 + 原因
+ */
+export async function softDeleteJob(
+  id: number,
+  reason?: string
+): Promise<{ ok: boolean; id: number; reason?: string }> {
+  await ensurePublishTable();
+
+  const { rows } = await pool.query(
+    `UPDATE social_publish_jobs
+        SET status = 'deleted',
+            scheduled_for = NULL,
+            approved_at = NULL,
+            last_error = $2,
+            retryable = FALSE,
+            updated_at = NOW()
+      WHERE id = $1
+        AND status IN ('draft', 'rejected', 'needs_review', 'approved')
+      RETURNING id`,
+    [id, reason ? reason.slice(0, 500) : '後台手動刪除']
+  );
+
+  if (rows.length === 0) {
+    // 查一下它現在是什麼狀態 → 回清楚的錯誤
+    const { rows: cur } = await pool.query(
+      `SELECT status FROM social_publish_jobs WHERE id = $1`,
+      [id]
+    );
+    if (cur.length === 0) {
+      return { ok: false, id, reason: `找不到 job ${id}` };
+    }
+    return {
+      ok: false,
+      id,
+      reason: `無法刪除：#${id} 狀態為 ${cur[0].status}（發布中／已發布的貼文不可刪除）`,
+    };
+  }
+
+  return { ok: true, id };
+}
+
+/**
+ * ⭐ 2026-12-28：退回草稿。只接受 draft / approved。
  *
  * reason 會寫進 last_error,方便人工知道為什麼被退回。
  */

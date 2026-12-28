@@ -1141,6 +1141,42 @@ export default function SocialDraftsPage() {
     }
   };
 
+  /**
+   * ⭐ 2026-12-28 Isaac：「不核準的貼文也不能刪除, 請修改為可個別刪除」
+   *
+   * → 走 DELETE /api/social/publish/<id>（後端只 UPDATE，不刪資料）
+   * → 只有未核准的（draft / rejected / needs_review）可以刪
+   */
+  const removeDraft = async (job: DraftJob) => {
+    if (
+      !confirm(
+        `刪除草稿 #${job.id}？\n\n${displayCaption(job.caption || '').slice(0, 60)}\n\n` +
+          `⚠️ 這只是把它從佇列移除（資料仍保留在 DB，可查可稽核）。\n` +
+          `若已核准 → 同時取消它的排程。\n` +
+          `發布中／已發布的貼文不能刪。`
+      )
+    ) {
+      return;
+    }
+    setBusyId(job.id);
+    setError(null);
+    try {
+      const r = await fetch(`/api/social/publish/${job.id}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: '後台手動刪除' }),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '刪除失敗');
+      alert(`已刪除 #${job.id}`);
+      await load();
+    } catch (e: any) {
+      setError(e.message || '刪除失敗');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   /** 圖片左右移動 */
   const moveImage = (job: DraftJob, index: number, dir: -1 | 1) => {
     const e = edits[job.id];
@@ -2414,6 +2450,32 @@ export default function SocialDraftsPage() {
                     >
                       退回
                     </button>
+
+                    {/* ⭐ 2026-12-28 Isaac：「不核準的貼文也不能刪除, 請修改為可個別刪除」
+                     *
+                     * → 每張卡片都能個別刪（draft / rejected / needs_review / approved）
+                     * → 已核准的也可刪（= 取消排程 + 軟關閉，行事曆上會消失）
+                     * → publishing / published 不讓刪（正在送／已發出的歷史）
+                     * → 後端只 UPDATE（status → 'deleted'），資料保留
+                     */}
+                    {job.status === 'published' ||
+                    job.status === 'publishing' ? (
+                      <span
+                        className="rounded-md border border-gray-200 bg-gray-50 px-4 py-2 text-sm font-medium text-gray-400"
+                        title="發布中／已發布的貼文不可刪除 —— 那是已送出去的歷史"
+                      >
+                        不可刪除
+                      </span>
+                    ) : (
+                      <button
+                        onClick={() => removeDraft(job)}
+                        disabled={busy}
+                        className="rounded-md border border-red-300 bg-white px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                        title="從佇列移除（資料仍保留在 DB）"
+                      >
+                        刪除
+                      </button>
+                    )}
                   </div>
                 </li>
               );
