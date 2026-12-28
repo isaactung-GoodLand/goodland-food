@@ -129,9 +129,14 @@ export async function verifyPublishedPost(
   //       驗 2026-12-27 那篇時 data[0] 就變成別篇 → 媒體數量/文案全部對不上。
   //
   //    → 改用單篇端點，指定 id 直接回該則貼文（實測可用）。
+  //
+  // ⚠️ **不要帶 `media` 欄位**（實測）：單篇端點回
+  //    `Tried accessing nonexisting field (media)（code 100）`
+  //    → 整個查詢失敗 → 所有貼文都會被判成驗證失敗。
+  //    `children` 已經足夠判斷輪播張數；單圖/影片靠 `media_type` 判斷。
   const url =
     `${THREADS_BASE}/${encodeURIComponent(contentId)}` +
-    `?fields=id,text,media_type,permalink,children,media` +
+    `?fields=id,text,media_type,permalink,children` +
     `&access_token=${encodeURIComponent(token)}`;
 
   let payload: Record<string, unknown>;

@@ -245,6 +245,56 @@ describe('verifyPublishedPost', () => {
     expect(v.problems.join(' ')).toContain('Graph 錯誤');
   });
 
+  it('🔴 2026-12-28 regression：查詢欄位不能帶 media（單篇端點沒有這個欄位）', async () => {
+    // 實測：帶 `media` 欄位 → Graph 回
+    //   `Tried accessing nonexisting field (media)（code 100）`
+    //   → 整個查詢失敗 → 每則貼文都被判成驗證失敗。
+    // ⚠️ 這是「修好端點之後」才會踩到的第二個坑。
+    const spy = mockGraph({ id: '123', media_type: 'TEXT_POST' });
+
+    await verifyPublishedPost({
+      threadsUserId: '999',
+      token: TOKEN,
+      contentId: '123',
+      expectedMediaCount: 0,
+      expectedMediaType: 'TEXT_POST',
+      expectedTextPrefix: 'x',
+    });
+
+    const url = String(spy.mock.calls[0]?.[0] ?? '');
+    // ⚠️ 不能用 `toContain('media')` 判斷 —— `media_type` 本身就含 "media"
+    // → 要檢查 fields 清單裡有沒有「media」這個欄位名
+    const fields = new URL(url).searchParams.get('fields') ?? '';
+    const fieldList = fields.split(',');
+    expect(fieldList, '不該有 media 欄位').not.toContain('media');
+    expect(fieldList).toContain('media_type');
+    // 但要有 children（判斷輪播張數要用）
+    expect(fieldList).toContain('children');
+  });
+
+  it('🔴 2026-12-28 regression：children 是 {data:[...]} → 張數要算對', async () => {
+    // Graph 對輪播回的是物件 {data:[...]}，不是陣列
+    mockGraph({
+      id: '123',
+      media_type: 'CAROUSEL_ALBUM',
+      text: 'x',
+      children: { data: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] },
+    });
+
+    const v = await verifyPublishedPost({
+      threadsUserId: '999',
+      token: TOKEN,
+      contentId: '123',
+      expectedMediaCount: 3,
+      expectedMediaType: 'CAROUSEL_ALBUM',
+      expectedTextPrefix: 'x',
+    });
+
+    expect(v.actualMediaCount).toBe(3);
+    expect(v.actualMediaType).toBe('CAROUSEL_ALBUM');
+    expect(v.ok).toBe(true);
+  });
+
   it('查不到貼文 → 不通過', async () => {
     // ⚠️ 單篇端點查不到時回的是「沒有 id 的空物件」或 Graph error
     //    → 兩種都要能判成「查不到」
