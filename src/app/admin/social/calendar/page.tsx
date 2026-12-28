@@ -17,9 +17,17 @@
  *
  * ⚠️ 只顯示「有排定時間」的貼文。沒有時間的（draft 未排程）不在行事曆上，
  *    但會列在下方「未排程」清單 → 提醒 Isaac 還沒排。
+ *
+ * ⭐ 2026-12-28 Isaac：「排程中只顯示核準的內容, 未核準的不要顯示」
+ *   → 行事曆只顯示**已核准**的（approved / publishing / published）
+ *   → 未核准的（draft / rejected / needs_review）完全不出現。
+ *   → 實測原本會混著 37 筆 draft + 19 筆 rejected + 2 筆 needs_review
+ *     在排程表上 → Isaac 誤以為「排程滿了」，實際上那些都還沒核准。
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+// ⭐ 2026-12-28：「已核准」狀態的單一事實來源（server + client 共用）
+import { APPROVED_STATUSES } from '@/lib/social/approved-status';
 
 export interface CalendarItem {
   id: number;
@@ -314,6 +322,11 @@ export default function SocialCalendarPage() {
    * ⭐ 2026-12-27：**排除自回覆**。
    *    自回覆的時間由主貼決定（沒有自己的 scheduled_for），
    *    把它列進「尚未排定」會讓清單看起來有几十則待處理 → 其實不需要管。
+   *
+   * ⭐ 2026-12-28 Isaac：「排程中只顯示核準的內容, 未核準的不要顯示」
+   *    → API 已經只回已核准的（approved / publishing / published）
+   *    → 這裡再濾一次是為了**保險**（前端不該假設後端篩過了）
+   *    → 未核准的（draft / rejected / needs_review）一律不顯示。
    */
   const unscheduled = useMemo(
     () =>
@@ -321,7 +334,8 @@ export default function SocialCalendarPage() {
         (it) =>
           !it.scheduled_for &&
           it.status !== 'published' &&
-          !it.reply_to_job_id
+          !it.reply_to_job_id &&
+          APPROVED_STATUSES.includes(it.status as never)
       ),
     [items]
   );
