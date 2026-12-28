@@ -71,6 +71,7 @@ export async function GET(request: NextRequest) {
     const { rows } = await pool.query(
       `SELECT id, filename, mime_type, size_bytes, created_at
          FROM social_media_assets
+        WHERE disabled_at IS NULL
         ORDER BY created_at DESC, id DESC
         LIMIT $1`,
       [limit]

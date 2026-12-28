@@ -82,6 +82,23 @@ export async function ensureMediaAssetTable(): Promise<void> {
       created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
+  // ⭐ 2026-12-28：軟關閉（soft-close）欄位
+  //   ⚠️ 素材表原本是「INSERT-only」→ 沒有任何方法能把沒用的素材從素材庫拿掉。
+  //   ⚠️ 甘田紅線：一律 UPDATE + soft-close，禁止 DELETE → 加 disabled_at / disabled_reason。
+  //   → 素材庫列表與出圖 route 都只取 disabled_at IS NULL。
+  await pool.query(
+    `ALTER TABLE social_media_assets
+       ADD COLUMN IF NOT EXISTS disabled_at TIMESTAMPTZ`
+  );
+  await pool.query(
+    `ALTER TABLE social_media_assets
+       ADD COLUMN IF NOT EXISTS disabled_reason TEXT`
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_social_media_assets_disabled
+       ON social_media_assets (disabled_at)
+       WHERE disabled_at IS NOT NULL`
+  );
   await pool.query(
     `CREATE INDEX IF NOT EXISTS idx_social_media_assets_created
        ON social_media_assets (created_at)`
@@ -234,7 +251,8 @@ export interface MediaAsset {
 export async function getMediaAsset(id: number): Promise<MediaAsset | null> {
   await ensureMediaAssetTable();
   const { rows } = await pool.query(
-    `SELECT id, filename, mime_type, data FROM social_media_assets WHERE id = $1`,
+    `SELECT id, filename, mime_type, data FROM social_media_assets
+      WHERE id = $1 AND disabled_at IS NULL`,
     [id]
   );
   if (!rows.length) return null;
@@ -277,7 +295,8 @@ export async function getMediaAssetKind(
 ): Promise<'image' | 'video' | 'unknown'> {
   await ensureMediaAssetTable();
   const { rows } = await pool.query(
-    `SELECT mime_type FROM social_media_assets WHERE id = $1`,
+    `SELECT mime_type FROM social_media_assets
+      WHERE id = $1 AND disabled_at IS NULL`,
     [id]
   );
   if (!rows.length) return 'unknown';
@@ -285,4 +304,63 @@ export async function getMediaAssetKind(
   if (mime.startsWith('video/')) return 'video';
   if (mime.startsWith('image/')) return 'image';
   return 'unknown';
+}
+
+/**
+ * ⭐ 2026-12-28：軟關閉（soft-close）一筆素材。
+ *
+ * 為什麼需要
+ * ----------
+ * 素材表原本是 **INSERT-only**（沒有任何移除機制）→ 測試殘留、
+ * 誤上傳的素材會永遠留在素材庫裡干擾選圖。
+ *
+ * ⚠️ 甘田紅線：**一律 UPDATE + soft-close，禁止 DELETE**
+ *    → 只加 `disabled_at` / `disabled_reason`，資料本體保留（稽核軌跡）。
+ *    → 素材庫列表與出圖 route 都會跳過 `disabled_at IS NOT NULL` 的素材。
+ *
+ * ⚠️ 不會動到 `social_publish_jobs`（草稿仍可能引用已軟關閉的素材）
+ *    → 那些草稿的媒體網址會 404 → 發布時會失敗 → 這是刻意的：
+ *      要嘛換掉素材，要嘛把草稿軟關閉，不能讓錯誤被掩蓋。
+ *
+ * @param id     素材 id
+ * @param reason 原因（寫進 disabled_reason，要可追溯）
+ * @param by     執行者識別
+ */
+export async function disableMediaAsset(
+  id: number,
+  reason: string,
+  by = 'secretary'
+): Promise<{ ok: boolean; reason?: string }> {
+  await ensureMediaAssetTable();
+
+  // 仍被草稿引用的素材 → 不允許關閉（避免靜默弄壞別的草稿）
+  const { rows } = await pool.query(
+    `SELECT id, platform, status
+       FROM social_publish_jobs
+      WHERE status IN ('draft', 'approved', 'publishing')
+        AND (media_url LIKE $1 OR media_urls::text LIKE $1 OR qr_code_url LIKE $1)
+      LIMIT 5`,
+    [`%/api/social/media/${id}%`]
+  );
+  if (rows.length > 0) {
+    return {
+      ok: false,
+      reason: `素材 #${id} 仍被 ${rows.length} 筆未發布草稿引用（${rows
+        .map((r) => `#${r.id} ${r.platform}/${r.status}`)
+        .join('、')}）→ 先換掉或軟關閉那些草稿`,
+    };
+  }
+
+  const { rows: updated } = await pool.query(
+    `UPDATE social_media_assets
+        SET disabled_at = NOW(),
+            disabled_reason = $2
+      WHERE id = $1 AND disabled_at IS NULL
+      RETURNING id`,
+    [id, `${reason}（by ${by}）`]
+  );
+  if (updated.length === 0) {
+    return { ok: false, reason: `素材 #${id} 不存在或已被軟關閉` };
+  }
+  return { ok: true };
 }
