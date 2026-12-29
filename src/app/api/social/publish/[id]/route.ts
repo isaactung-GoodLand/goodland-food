@@ -14,7 +14,7 @@
  * 安全語質（與 approve 一致）：
  *   - 只有 draft / rejected 可以改（updateDraft 內部擋）
  *   - 已 approved 的不能改 → 否則「實際發出去的」會與「核准時看到的」不一致
- *   - 文字超過平台上限時擋下（Threads 500 bytes），
+ *   - 文字超過平台上限時擋下（Threads 500 字元），
  *     但**不靜默截斷** —— 截掉半句話的貼文比發不出去更糟。
  *
  * ── DELETE（軟關閉）─────────────────────────────
@@ -40,20 +40,22 @@ import {
   getJob,
   isVideoUrl,
   softDeleteJob,
-  stripDraftMarker,
   updateDraft,
 } from '@/lib/social/queue';
 import { isAdminAuthorized } from '@/lib/social/publish-auth';
 import { THREADS_TEXT_LIMIT } from '@/lib/social/publish-threads';
-// ⭐ 2026-12-26：文字長度計算（實測證實是 code points，不是 bytes）
-import { charLength } from '@/lib/social/text-length';
+// ⭐ 2026-12-29：貼文文字的共用處理（剝 marker + 算字元數）—— 單一事實來源
+import {
+  countCaptionChars,
+  stripMarkerForDisplay,
+} from '@/lib/social/caption';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-/** 各平台的文字上限（bytes）。 */
+/** 各平台的文字上限（字元，code points）。 */
 const PLATFORM_TEXT_LIMIT: Record<string, number> = {
-  threads: THREADS_TEXT_LIMIT, // 500 bytes（UTF-8）
+  threads: THREADS_TEXT_LIMIT, // 500 字元（code points）
   instagram: 2200,
   facebook: 63206,
 };
@@ -109,11 +111,11 @@ export async function PATCH(
       // ⚠️ 冪等 marker 是內部標記，不是貼文內容。
       //    queue.updateDraft() 會自己處理 marker 的保留／補回，
       //    這裡只需要用「乾淨文字」算字元數。
-      const clean = stripDraftMarker(body.caption);
+      const clean = stripMarkerForDisplay(body.caption);
 
       // ⭐ 2026-12-26：算「字元數」（code points），不是 bytes。
       //    實測 Threads 接受中文 500 字（1500 bytes）→ 官方上限是字元不是位元組。
-      const chars = charLength(clean);
+      const chars = countCaptionChars(body.caption);
       if (chars > limit) {
         return Response.json(
           {
@@ -211,7 +213,7 @@ export async function PATCH(
     return Response.json({
       ok: true,
       job: updated,
-      caption_chars: charLength(stripDraftMarker(updated.caption ?? '')),
+      caption_chars: countCaptionChars(updated.caption ?? ''),
     });
   } catch (e) {
     console.error(`[social/publish] PATCH ${id} 失敗: ${String(e)}`);

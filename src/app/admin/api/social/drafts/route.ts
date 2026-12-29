@@ -26,31 +26,13 @@ import { NextRequest } from 'next/server';
 import { listJobs } from '@/lib/social/queue';
 import { isAdminAuthorized } from '@/lib/social/publish-auth';
 import { THREADS_TEXT_LIMIT } from '@/lib/social/publish-threads';
-// ⭐ 2026-12-26：文字長度計算（實測證實是 code points，不是 bytes）
-import { charLength } from '@/lib/social/text-length';
+// ⭐ 2026-12-29：貼文文字的共用處理（剝 marker + 算字元數）—— 單一事實來源
+import { countCaptionChars } from '@/lib/social/caption';
 // ⭐ 2026-12-28：草稿媒體的單一事實來源（含 QR 附加 + 影片判定）
 import { resolveJobMedia } from '@/lib/social/job-media';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-
-/** 排程冪等 marker（內部標記，顯示時要剝掉）。 */
-const DRAFT_MARKER = '[TH]';
-
-/**
- * 剝掉 marker 後的字元數（= 實際會發出去的量）。
- *
- * ⭐ 2026-12-26：原本用 Buffer.byteLength() → 中文 500 字會算成 1500，
- *    遠超 500 上限 → 所有草稿都被標成「超標」。
- *    實測（scripts/probe-threads-text-limit.ts）Threads 接受中文 500 字
- *    → 規則是 code points，不是 bytes。
- */
-function captionChars(caption: string): number {
-  const stripped = caption.startsWith(DRAFT_MARKER)
-    ? caption.slice(DRAFT_MARKER.length).replace(/^\s+/, '')
-    : caption;
-  return charLength(stripped);
-}
 
 export async function GET(request: NextRequest) {
   if (!(await isAdminAuthorized(request))) {
@@ -87,7 +69,7 @@ export async function GET(request: NextRequest) {
           target_account_id: j.target_account_id,
           caption: j.caption ?? '',
           /** 實際會發出去的字元數（已剝掉排程 marker） */
-          caption_chars: captionChars(j.caption ?? ''),
+          caption_chars: countCaptionChars(j.caption ?? ''),
           /** 該平台的文字上限（字元），0 = 不限 */
           text_limit:
             j.platform === 'threads' ? THREADS_TEXT_LIMIT : 2200,
@@ -112,6 +94,11 @@ export async function GET(request: NextRequest) {
           content_type: j.content_type ?? 'product',
           /** ⭐ 2026-12-27：內容群組 id（同一則內容的三平台共用 → 審核台合成一張卡片） */
           content_group_id: j.content_group_id ?? null,
+          /**
+           * ⭐ 2026-12-29 Isaac：「web 加 tag 待核準, 作為分類」
+           *   分類標籤 → 審核台可依 tag 篩選。
+           */
+          tags: Array.isArray(j.tags) ? j.tags : [],
           status: j.status,
           scheduled_for: j.scheduled_for,
           created_at: j.created_at,

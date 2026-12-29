@@ -68,6 +68,13 @@ interface DraftJob {
    * → 審核台合成**一張卡片**，平台用勾選框選擇，一次核准。
    */
   content_group_id: string | null;
+  /**
+   * ⭐ 2026-12-29 Isaac：「web 加 tag 待核準, 作為分類」
+   *
+   * 分類標籤（tag）→ 審核台的分類依據，可依 tag 篩選。
+   * ⚠️ 後端回傳的欄位（TEXT[]）→ 一律是字串陣列（沒有就是空陣列）。
+   */
+  tags: string[];
 }
 
 /** 每張草稿的編輯狀態（未儲存）。 */
@@ -111,6 +118,41 @@ const PLATFORM_LIMIT: Record<
   facebook: { maxChars: 2200, maxImages: 10, requiresMedia: false },
   instagram: { maxChars: 2200, maxImages: 20, requiresMedia: true },
 };
+
+/**
+ * ⭐ 2026-12-29 Isaac：「web 加 tag 待核準, 作為分類」
+ *
+ * 常用分類標籤（快速按鈕）—— 點一下即切換（有→移除、沒有→加上）。
+ *
+ * 為什麼要「常用 tag」
+ * ------------------
+ * 分類是為了讓 Isaac 在審核台快速分流（暗語 / 產品 / 新品 / 待改文案…）
+ * → 大部分情況就是這幾類 → 一鍵點比打字快。
+ * → 但不是限制：文字輸入框可以輸入任意 tag。
+ */
+const COMMON_TAGS: string[] = [
+  '港式暗語',
+  '產品',
+  '新品',
+  '過年',
+  '文案待修',
+];
+
+/** 每個 tag 的長度上限（與後端單篇 tags API 一致 → 前端也要擋）。 */
+const TAG_MAX_LENGTH = 30;
+/** 每則貼文的 tag 數量上限（與後端單篇 tags API 一致 → 前端也要擋）。 */
+const TAG_MAX_COUNT = 20;
+
+/**
+ * 整理 tag 陣列：trim → 去掉空字串 → 去重。
+ *
+ * ⚠️ 與後端 `updateJobTags()` 的規則一致（前端先擋一次，不要送出髒資料）。
+ */
+function normalizeTags(tags: string[]): string[] {
+  return Array.from(
+    new Set(tags.map((t) => t.trim()).filter((t) => t !== ''))
+  );
+}
 
 type Filter =
   | 'all'
@@ -271,6 +313,192 @@ function isVideoAsset(a: {
   return /\.(mp4|mov|m4v|webm)(\?|$)/i.test(name);
 }
 
+/**
+ * ⭐ 2026-12-29 Isaac：「web 加 tag 待核準, 作為分類」
+ *
+ * 分類標籤（tag）編輯器 —— 單篇卡片與群組卡片共用。
+ *
+ * 為什麼做成獨立元件
+ * ------------------
+ * - tag 編輯有「自訂輸入框」的狀態（輸入到一半的字、輸入框開著沒有）
+ *   → 放在卡片裡會讓兩種卡片各寫一份 → 容易改到其中一邊。
+ * - 單篇與群組的差別只有「外觀/文案/儲存目標」，互動邏輯完全一樣
+ *   → 抽成元件後只差一個 callback。
+ *
+ * 互動
+ * ----
+ * - 常用 tag 快速按鈕：點一下即切換（有 → 移除、沒有 → 加上）
+ * - 文字輸入框：輸入任意 tag，按 Enter 新增
+ * - 「儲存」按鈕：把目前的 tag 送到後端
+ *
+ * ⚠️ 已核准（approved）的貼文只能**唯讀顯示**（不能改）
+ *    → 否則「實際發出去的」會與「核准時看到的」不一致。
+ */
+function TagEditor({
+  tags,
+  readOnly,
+  saving,
+  savingLabel,
+  dirty,
+  onToggle,
+  onAddCustom,
+  onSave,
+  title,
+}: {
+  /** 目前顯示的 tag */
+  tags: string[];
+  /** 唯讀（已核准的貼文不能改） */
+  readOnly: boolean;
+  /** 儲存中 */
+  saving: boolean;
+  /** 儲存按鈕的文字 */
+  savingLabel: string;
+  /** 有未儲存的修改 */
+  dirty: boolean;
+  /** 切換一個 tag */
+  onToggle: (tag: string) => void;
+  /** 新增一個自訂 tag */
+  onAddCustom: (raw: string) => void;
+  /** 儲存 */
+  onSave: () => void;
+  /** 區塊標題 */
+  title: string;
+}) {
+  const [inputOpen, setInputOpen] = useState(false);
+  const [text, setText] = useState('');
+
+  // ⚠️ 輸入框開著時才顯示；關掉要把輸入的字清掉（避免下次開殘留舊字）
+  const closeInput = () => {
+    setInputOpen(false);
+    setText('');
+  };
+
+  const submit = () => {
+    const clean = text.trim();
+    if (!clean) {
+      closeInput();
+      return;
+    }
+    onAddCustom(clean);
+    setText('');
+  };
+
+  return (
+    <div className="rounded border border-gray-200 bg-gray-50/60 p-3">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="font-medium text-gray-700">
+          {title}
+          {tags.length > 0 && (
+            <span className="ml-1 text-gray-500">（{tags.length} 個）</span>
+          )}
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {!readOnly && (
+            <button
+              onClick={() => (inputOpen ? closeInput() : setInputOpen(true))}
+              className="rounded border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50"
+              title="自己打一個分類"
+            >
+              {inputOpen ? '取消' : '＋ 自訂 tag'}
+            </button>
+          )}
+          {!readOnly && (
+            <button
+              onClick={onSave}
+              disabled={!dirty || saving}
+              className={
+                dirty
+                  ? 'rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-gray-300'
+                  : 'rounded bg-gray-300 px-3 py-1 text-xs font-medium text-white disabled:cursor-not-allowed'
+              }
+            >
+              {saving ? '儲存中…' : savingLabel}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* ── 目前有的 tag（徽章；唯讀時不可點） ── */}
+      <div className="mb-2 flex flex-wrap gap-1.5">
+        {tags.length === 0 ? (
+          <span className="text-xs text-gray-500">（還沒有分類）</span>
+        ) : (
+          tags.map((t) => (
+            <button
+              key={t}
+              onClick={() => !readOnly && onToggle(t)}
+              disabled={readOnly}
+              className={
+                readOnly
+                  ? 'rounded bg-gray-200 px-2 py-0.5 text-[11px] font-medium text-gray-700'
+                  : 'rounded bg-indigo-100 px-2 py-0.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-200'
+              }
+              title={readOnly ? '已核准的貼文不可改分類' : '點一下移除這個分類'}
+            >
+              #{t}
+            </button>
+          ))
+        )}
+      </div>
+
+      {/* ── 常用 tag 快速按鈕 ── */}
+      {!readOnly && (
+        <div className="flex flex-wrap gap-1.5">
+          {COMMON_TAGS.map((t) => {
+            const on = tags.includes(t);
+            return (
+              <button
+                key={t}
+                onClick={() => onToggle(t)}
+                className={
+                  on
+                    ? 'rounded border border-indigo-500 bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white'
+                    : 'rounded border border-gray-300 bg-white px-2 py-0.5 text-[11px] text-gray-600 hover:bg-gray-50'
+                }
+                title={on ? '點一下移除' : '點一下加上這個分類'}
+              >
+                {on ? '✓ ' : ''}
+                {t}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* ── 自訂 tag 輸入框（按 Enter 新增） ── */}
+      {inputOpen && !readOnly && (
+        <div className="mt-2 flex items-center gap-2">
+          <input
+            autoFocus
+            value={text}
+            onChange={(ev) => setText(ev.target.value)}
+            onKeyDown={(ev) => {
+              if (ev.key === 'Enter') {
+                ev.preventDefault();
+                submit();
+              }
+            }}
+            placeholder="輸入分類後按 Enter…"
+            className="flex-1 rounded border border-gray-300 px-2 py-1 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-indigo-300"
+          />
+          <button
+            onClick={submit}
+            className="rounded bg-indigo-600 px-2 py-1 text-xs font-medium text-white hover:bg-indigo-700"
+          >
+            新增
+          </button>
+        </div>
+      )}
+
+      {dirty && !readOnly && (
+        <span className="mt-2 inline-block rounded bg-orange-100 px-2 py-1 text-[10px] font-medium text-orange-800">
+          有未儲存的分類修改
+        </span>
+      )}
+    </div>
+  );
+}
+
 export default function SocialDraftsPage() {
   const [jobs, setJobs] = useState<DraftJob[]>([]);
   const [loading, setLoading] = useState(true);
@@ -340,6 +568,50 @@ export default function SocialDraftsPage() {
   const [groupEdits, setGroupEdits] = useState<
     Record<string, { images: string[]; qr: string | null; video: string | null }>
   >({});
+  /**
+   * ⭐ 2026-12-29：群組的**文字**編輯狀態（未儲存）。
+   *
+   * 為什麼要獨立一份（不混進 `groupEdits`）：
+   *   `groupEdits` 是**媒體**用的（images / qr / video），型別完全不同
+   *   → 混在一起會分不清「有未儲存的媒體修改」跟「有未儲存的文字修改」
+   *   → 群組的核准按鈕要在**任一邊**有未儲存修改時停用。
+   *
+   * 結構：groupId → platform → 文字
+   * ⚠️ 只存「**未儲存**的修改」→ 沒改過的平台要從伺服器版本推導
+   *    （見 groupCaptionValue()）。
+   */
+  const [groupCaptionEdits, setGroupCaptionEdits] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  /** 正在儲存群組文字的群組 id */
+  const [savingGroupCaptionId, setSavingGroupCaptionId] = useState<
+    string | null
+  >(null);
+  /**
+   * ⭐ 2026-12-29 Isaac：「web 加 tag 待核準, 作為分類」
+   *
+   * **單篇**的 tag 編輯狀態（未儲存）。
+   * 結構：job id → tag 陣列
+   *
+   * ⚠️ 只存「**未儲存**的修改」→ 沒改過的要退回伺服器版本（見 jobTagsValue()）。
+   */
+  const [tagEdits, setTagEdits] = useState<Record<number, string[]>>({});
+  /**
+   * ⭐ 2026-12-29：群組的 tag 編輯狀態（未儲存）。
+   *
+   * 為什麼要獨立一份：
+   *   - 群組是一次套用到三個平台 → 一份狀態、一次儲存（呼叫群組 tag API）
+   *   - key = 群組 id（不是 job id）→ 跟群組的媒體／文字編輯一致
+   */
+  const [groupTagEdits, setGroupTagEdits] = useState<
+    Record<string, string[]>
+  >({});
+  /** 正在儲存 tag 的單篇 job id */
+  const [savingTagJobId, setSavingTagJobId] = useState<number | null>(null);
+  /** 正在儲存 tag 的群組 id */
+  const [savingGroupTagId, setSavingGroupTagId] = useState<string | null>(null);
+  /** tag 篩選（單選；再點一次同一個 tag → 取消篩選） */
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
   /** 正在上傳的群組 id */
   const [uploadingGroupId, setUploadingGroupId] = useState<string | null>(null);
   /** 正在儲存群組媒體的群組 id */
@@ -392,6 +664,15 @@ export default function SocialDraftsPage() {
         }
       }
       setGroupSelection(sel);
+
+      // ⚠️ ⭐ 2026-12-29：群組的**文字**編輯狀態也要重置
+      //    （伺服器版本才是權威 → 未儲存的修改不能留在畫面上）
+      //    與既有的 setEdits(nextEdits) 同一個時機。
+      setGroupCaptionEdits({});
+
+      // ⭐ 2026-12-29：tag 的編輯狀態也要重置（伺服器版本才是權威）
+      setTagEdits({});
+      setGroupTagEdits({});
     } catch (e: any) {
       setError(e.message || '載入失敗');
     } finally {
@@ -415,25 +696,49 @@ export default function SocialDraftsPage() {
     }
   }, []);
   const filtered = useMemo(() => {
-    switch (filter) {
-      case 'culture':
-        return jobs.filter((j) => j.content_type === 'culture');
-      case 'product':
-        return jobs.filter((j) => j.content_type === 'product');
-      case 'over_limit':
-        return jobs.filter(
-          (j) => j.text_limit > 0 && j.caption_chars > j.text_limit
-        );
-      case 'platform_threads':
-        return jobs.filter((j) => j.platform === 'threads');
-      case 'platform_facebook':
-        return jobs.filter((j) => j.platform === 'facebook');
-      case 'platform_instagram':
-        return jobs.filter((j) => j.platform === 'instagram');
-      default:
-        return jobs;
+    // ⭐ 2026-12-29：tag 篩選（tag 當作分類依據）
+    //    → 先做完一般篩選，再只留下「有這個 tag」的貼文。
+    //    ⚠️ 群組卡片的主貼與自回覆：只要**群組內任一則**有這個 tag 就整組顯示
+    //       （tag 是跟著內容走的 → 篩選要把整組一起撈出來，不然會看到半張卡片）。
+    const base = (() => {
+      switch (filter) {
+        case 'culture':
+          return jobs.filter((j) => j.content_type === 'culture');
+        case 'product':
+          return jobs.filter((j) => j.content_type === 'product');
+        case 'over_limit':
+          return jobs.filter(
+            (j) => j.text_limit > 0 && j.caption_chars > j.text_limit
+          );
+        case 'platform_threads':
+          return jobs.filter((j) => j.platform === 'threads');
+        case 'platform_facebook':
+          return jobs.filter((j) => j.platform === 'facebook');
+        case 'platform_instagram':
+          return jobs.filter((j) => j.platform === 'instagram');
+        default:
+          return jobs;
+      }
+    })();
+
+    if (!tagFilter) return base;
+
+    const hasTag = (j: DraftJob) =>
+      Array.isArray(j.tags) && j.tags.includes(tagFilter);
+
+    // 群組：整組一起撈（主貼或自回覆有 tag → 整組顯示）
+    const groupIdsWithTag = new Set<string>();
+    for (const j of jobs) {
+      if (!hasTag(j)) continue;
+      if (j.content_group_id) groupIdsWithTag.add(j.content_group_id);
     }
-  }, [jobs, filter]);
+
+    return base.filter(
+      (j) =>
+        hasTag(j) ||
+        (!!j.content_group_id && groupIdsWithTag.has(j.content_group_id))
+    );
+  }, [jobs, filter, tagFilter]);
 
   /**
    * ⭐ 2026-12-27：把草稿分成「群組」與「單篇」。
@@ -533,8 +838,16 @@ export default function SocialDraftsPage() {
       const needsMedia = limits.some((l) => l.requiresMedia);
 
       // 用群組內最長的文案、最多的媒體來檢查（三平台文案可能不同）
+      // ⚠️ ⭐ 2026-12-29：優先用群組的**文字**編輯狀態（未儲存時也要即時顯示）
+      //    （⚠️ 不能呼叫 groupCaptionValue() → 那個 const 宣告在後面，會 TDZ）
+      const gCe = groupCaptionEdits[g.groupId];
       const chars = Math.max(
-        ...members.map((j) => charLen(displayCaption(j.caption)))
+        ...members.map((j) => {
+          const dirty = gCe?.[j.platform];
+          const text =
+            typeof dirty === 'string' ? dirty : displayCaption(j.caption);
+          return charLen(text);
+        })
       );
       // ⭐ 2026-12-28：媒體張數要含 QR（QR 是最後一張圖，真的會發出去）
       //    且優先用群組的編輯狀態（未儲存時也要即時顯示）
@@ -568,7 +881,7 @@ export default function SocialDraftsPage() {
     }
 
     return out;
-  }, [groups.groupList, groupSelection, edits, groupEdits]);
+  }, [groups.groupList, groupSelection, edits, groupEdits, groupCaptionEdits]);
 
   /** ⭐ 2026-12-27：切換群組裡某個平台的勾選 */
   const toggleGroupPlatform = (groupId: string, platform: string) => {
@@ -736,6 +1049,419 @@ export default function SocialDraftsPage() {
       setError(err.message || '儲存群組媒體失敗');
     } finally {
       setSavingGroupId(null);
+    }
+  };
+
+  /**
+   * ⭐ 2026-12-29：群組某個平台**目前顯示**的文字。
+   *
+   * `groupCaptionEdits` 只存「**未儲存**的修改」
+   * → 沒改過的平台要退回伺服器版本（displayCaption 剝掉 [TH] marker）。
+   */
+  const groupCaptionValue = (
+    groupId: string,
+    platform: string,
+    serverCaption: string
+  ): string => {
+    const dirty = groupCaptionEdits[groupId]?.[platform];
+    if (typeof dirty === 'string') return dirty;
+    return displayCaption(serverCaption);
+  };
+
+  /**
+   * ⭐ 2026-12-29：群組的**文字**有沒有未儲存修改。
+   *
+   * → 群組的核准按鈕要在有未儲存修改時停用
+   *   （避免「核准的內容」跟「實際發出去的內容」不一致）。
+   */
+  const isGroupCaptionDirty = useCallback(
+    (groupId: string): boolean => {
+      const editsForGroup = groupCaptionEdits[groupId];
+      if (!editsForGroup) return false;
+      const g = groups.groupList.find((x) => x.groupId === groupId);
+      if (!g) return false;
+      for (const j of g.jobs) {
+        if (j.reply_to_job_id) continue;
+        const dirty = editsForGroup[j.platform];
+        if (typeof dirty !== 'string') continue;
+        if (dirty !== displayCaption(j.caption)) return true;
+      }
+      return false;
+    },
+    [groupCaptionEdits, groups.groupList]
+  );
+
+  /**
+   * ⭐ 2026-12-29：單篇的 tag 有沒有未儲存修改。
+   */
+  const isTagDirty = useCallback(
+    (job: DraftJob): boolean => {
+      const dirty = tagEdits[job.id];
+      if (!Array.isArray(dirty)) return false;
+      const server = Array.isArray(job.tags) ? job.tags : [];
+      if (dirty.length !== server.length) return true;
+      return dirty.some((t, i) => t !== server[i]);
+    },
+    [tagEdits]
+  );
+
+  /**
+   * ⭐ 2026-12-29：群組的 tag 有沒有未儲存修改。
+   */
+  const isGroupTagDirty = useCallback(
+    (groupId: string, mainJobs: DraftJob[]): boolean => {
+      const dirty = groupTagEdits[groupId];
+      if (!Array.isArray(dirty)) return false;
+      const base = mainJobs[0];
+      const server = base && Array.isArray(base.tags) ? base.tags : [];
+      if (dirty.length !== server.length) return true;
+      return dirty.some((t, i) => t !== server[i]);
+    },
+    [groupTagEdits]
+  );
+
+  /**
+   * ⭐ 2026-12-29：全部可用的 tag（從所有草稿收集）+ 各自的數量。
+   *
+   * 收集來源：**所有**草稿（不是只有篩選後的）→ 否則篩選一次就看不到其他 tag。
+   */
+  const tagStats = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const j of jobs) {
+      for (const t of Array.isArray(j.tags) ? j.tags : []) {
+        if (!t) continue;
+        counts.set(t, (counts.get(t) ?? 0) + 1);
+      }
+    }
+    // 依數量排序（多的在前）；同數量依名稱排 → 畫面順序穩定
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-TW'))
+      .map(([tag, count]) => ({ tag, count }));
+  }, [jobs]);
+
+  /**
+   * ⭐ 2026-12-29：儲存群組的**貼文文字**。
+   *
+   * 呼叫 `PATCH /api/social/publish/group/<groupId>/caption`
+   * → 後端一次套用到群組內所有 draft 的主貼（回覆鏈不參與）。
+   *
+   * ⚠️ 這支 API **絕對不會發布任何東西** → 改完還是要另外按核准。
+   */
+  const saveGroupCaption = async (groupId: string) => {
+    const editsForGroup = groupCaptionEdits[groupId];
+    if (!editsForGroup) return;
+
+    const g = groups.groupList.find((x) => x.groupId === groupId);
+    if (!g) return;
+
+    // ── 儲存前先檢查字元上限（用群組內各平台上限的最小值） ──
+    //    ⚠️ 這是「最大公因數」：群組一次核准多平台 → 內容必須同時滿足所有平台
+    const mainJobs = g.jobs.filter((j) => !j.reply_to_job_id);
+    const groupLimit = Math.min(
+      ...mainJobs.map((j) => PLATFORM_LIMIT[j.platform]?.maxChars ?? 2200)
+    );
+    for (const j of mainJobs) {
+      const dirty = editsForGroup[j.platform];
+      if (typeof dirty !== 'string') continue;
+      const chars = charLen(dirty);
+      if (chars > groupLimit) {
+        setError(
+          `群組 ${groupId} 的 ${PLATFORM_LABEL[j.platform] ?? j.platform} 文字是 ` +
+            `${chars} 字元，超過群組共同上限 ${groupLimit} 字元 —— 請先縮短再儲存`
+        );
+        return;
+      }
+    }
+
+    // ── 決定要用「統一文案」還是「分平台文案」 ──
+    //    三平台文案本來就相同（常見情況）→ 送 caption（一次套用）
+    //    三平台文案不同 → 送 captions（每個平台各自的字）
+    const changedPlatforms = mainJobs.filter((j) => {
+      const dirty = editsForGroup[j.platform];
+      return (
+        typeof dirty === 'string' && dirty !== displayCaption(j.caption)
+      );
+    });
+    if (changedPlatforms.length === 0) return;
+
+    const allSame = changedPlatforms.every(
+      (j) =>
+        editsForGroup[j.platform] ===
+        editsForGroup[changedPlatforms[0].platform]
+    );
+
+    setSavingGroupCaptionId(groupId);
+    setError(null);
+    try {
+      const body: Record<string, unknown> = allSame
+        ? { caption: editsForGroup[changedPlatforms[0].platform] }
+        : {
+            captions: changedPlatforms.reduce<Record<string, string>>(
+              (acc, j) => {
+                acc[j.platform] = editsForGroup[j.platform];
+                return acc;
+              },
+              {}
+            ),
+          };
+
+      const r = await fetch(
+        `/api/social/publish/group/${encodeURIComponent(groupId)}/caption`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }
+      );
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '儲存群組文字失敗');
+
+      // 清掉這個群組的文字編輯狀態
+      setGroupCaptionEdits((prev) => {
+        const next = { ...prev };
+        delete next[groupId];
+        return next;
+      });
+      await load();
+      alert(`✓ 已更新群組 ${groupId} 的文字（${data.updated} 個平台）`);
+    } catch (err: any) {
+      setError(err.message || '儲存群組文字失敗');
+    } finally {
+      setSavingGroupCaptionId(null);
+    }
+  };
+
+  // ══════════════════════════════════════════════════════════════
+  // ⭐ 2026-12-29 Isaac：「web 加 tag 待核準, 作為分類」
+  //    → 審核台的 tag 編輯（單篇 + 群組）與 tag 篩選
+  // ══════════════════════════════════════════════════════════════
+
+  /**
+   * 這則貼文**目前顯示**的 tag。
+   *
+   * `tagEdits` 只存「**未儲存**的修改」→ 沒改過的要退回伺服器版本。
+   */
+  const jobTagsValue = (job: DraftJob): string[] => {
+    const dirty = tagEdits[job.id];
+    if (Array.isArray(dirty)) return dirty;
+    return Array.isArray(job.tags) ? job.tags : [];
+  };
+
+  /**
+   * 群組**目前顯示**的 tag。
+   *
+   * 群組的 tag = 群組內主貼的 tag（後端一次套用到三個平台 → 他們的 tag 相同）
+   * → 取第一個主貼當基準；沒有未儲存修改就用伺服器版本。
+   */
+  const groupTagsValue = (groupId: string, mainJobs: DraftJob[]): string[] => {
+    const dirty = groupTagEdits[groupId];
+    if (Array.isArray(dirty)) return dirty;
+    const base = mainJobs[0];
+    return base && Array.isArray(base.tags) ? base.tags : [];
+  };
+
+  /**
+   * 切換一個 tag（有 → 移除、沒有 → 加上）。
+   *
+   * ⚠️ 前端也要擋上限（後端也會擋，但不要送出髒資料浪費一次往返）。
+   *
+   * @param current 目前顯示的 tag
+   * @param tag 要切換的 tag
+   * @param apply 套用結果的 callback
+   */
+  const toggleTag = (
+    current: string[],
+    tag: string,
+    apply: (next: string[]) => void
+  ) => {
+    const clean = tag.trim();
+    if (!clean) return;
+    if (clean.length > TAG_MAX_LENGTH) {
+      setError(`分類標籤最長 ${TAG_MAX_LENGTH} 個字元：「${clean}」`);
+      return;
+    }
+    const has = current.includes(clean);
+    const next = has
+      ? current.filter((t) => t !== clean)
+      : [...current, clean];
+    if (!has && next.length > TAG_MAX_COUNT) {
+      setError(`分類標籤最多 ${TAG_MAX_COUNT} 個`);
+      return;
+    }
+    apply(next);
+  };
+
+  /** 單篇：切換 tag */
+  const toggleJobTag = (job: DraftJob, tag: string) => {
+    toggleTag(jobTagsValue(job), tag, (next) =>
+      setTagEdits((prev) => ({ ...prev, [job.id]: next }))
+    );
+  };
+
+  /** 群組：切換 tag（一次套用到三個平台） */
+  const toggleGroupTag = (groupId: string, mainJobs: DraftJob[], tag: string) => {
+    toggleTag(groupTagsValue(groupId, mainJobs), tag, (next) =>
+      setGroupTagEdits((prev) => ({ ...prev, [groupId]: next }))
+    );
+  };
+
+  /** 單篇：新增一個自訂 tag（文字輸入框按 Enter） */
+  const addCustomJobTag = (job: DraftJob, raw: string) => {
+    const clean = raw.trim();
+    if (!clean) return;
+    if (clean.length > TAG_MAX_LENGTH) {
+      setError(`分類標籤最長 ${TAG_MAX_LENGTH} 個字元：「${clean}」`);
+      return;
+    }
+    const current = jobTagsValue(job);
+    if (current.includes(clean)) return;
+    if (current.length + 1 > TAG_MAX_COUNT) {
+      setError(`分類標籤最多 ${TAG_MAX_COUNT} 個`);
+      return;
+    }
+    setTagEdits((prev) => ({
+      ...prev,
+      [job.id]: [...current, clean],
+    }));
+  };
+
+  /** 群組：新增一個自訂 tag */
+  const addCustomGroupTag = (
+    groupId: string,
+    mainJobs: DraftJob[],
+    raw: string
+  ) => {
+    const clean = raw.trim();
+    if (!clean) return;
+    if (clean.length > TAG_MAX_LENGTH) {
+      setError(`分類標籤最長 ${TAG_MAX_LENGTH} 個字元：「${clean}」`);
+      return;
+    }
+    const current = groupTagsValue(groupId, mainJobs);
+    if (current.includes(clean)) return;
+    if (current.length + 1 > TAG_MAX_COUNT) {
+      setError(`分類標籤最多 ${TAG_MAX_COUNT} 個`);
+      return;
+    }
+    setGroupTagEdits((prev) => ({ ...prev, [groupId]: [...current, clean] }));
+  };
+
+  /**
+   * ⭐ 2026-12-29：儲存**單篇**的 tag。
+   *
+   * 呼叫 `PATCH /api/social/publish/<id>/tags` → 後端只改 draft / rejected。
+   */
+  const saveJobTags = async (job: DraftJob) => {
+    const next = tagEdits[job.id];
+    if (!Array.isArray(next)) return;
+
+    setSavingTagJobId(job.id);
+    setError(null);
+    try {
+      const r = await fetch(`/api/social/publish/${job.id}/tags`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tags: next }),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '儲存分類失敗');
+      setTagEdits((prev) => {
+        const n = { ...prev };
+        delete n[job.id];
+        return n;
+      });
+      await load();
+      alert(`✓ 已更新 #${job.id} 的分類`);
+    } catch (err: any) {
+      setError(err.message || '儲存分類失敗');
+    } finally {
+      setSavingTagJobId(null);
+    }
+  };
+
+  /**
+   * ⭐ 2026-12-29：儲存**群組**的 tag（一次套用到三個平台的主貼）。
+   *
+   * 呼叫 `PATCH /api/social/publish/group/<groupId>/tags`
+   * → 回覆鏈不參與、只改 draft / rejected（與群組文字／媒體編輯同一套規則）。
+   */
+  const saveGroupTags = async (groupId: string) => {
+    const next = groupTagEdits[groupId];
+    if (!Array.isArray(next)) return;
+
+    setSavingGroupTagId(groupId);
+    setError(null);
+    try {
+      const r = await fetch(
+        `/api/social/publish/group/${encodeURIComponent(groupId)}/tags`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tags: next }),
+        }
+      );
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '儲存群組分類失敗');
+      setGroupTagEdits((prev) => {
+        const n = { ...prev };
+        delete n[groupId];
+        return n;
+      });
+      await load();
+      alert(`✓ 已更新群組 ${groupId} 的分類（${data.updated} 個平台）`);
+    } catch (err: any) {
+      setError(err.message || '儲存群組分類失敗');
+    } finally {
+      setSavingGroupTagId(null);
+    }
+  };
+
+  /**
+   * ⭐ 2026-12-29：群組卡片的「刪除」—— 整組（三平台主貼 + 自回覆）軟關閉。
+   *
+   * 呼叫 `DELETE /api/social/publish/group/<groupId>`
+   * → 後端只 UPDATE（status → 'deleted'），**資料仍保留在 DB**（甘田紅線）。
+   *
+   * ⚠️ publishing / published 不可刪（那是已送出去的歷史）。
+   */
+  const removeGroup = async (groupId: string, mainJobs: DraftJob[]) => {
+    const locked = mainJobs.some(
+      (j) => j.status === 'publishing' || j.status === 'published'
+    );
+    if (locked) {
+      setError('這個群組有貼文正在發布／已發布 → 不可刪除');
+      return;
+    }
+    if (
+      !confirm(
+        `刪除這則三平台貼文（${mainJobs.map((j) => `#${j.id}`).join(' · ')}）？\n\n` +
+          `⚠️ 這會把這則的**三平台主貼與自回覆**全部從佇列移除。\n` +
+          `（資料仍保留在 DB，可查可稽核 —— 不是真的刪資料。）\n` +
+          `若已核准 → 同時取消它的排程。\n` +
+          `發布中／已發布的貼文不能刪。`
+      )
+    ) {
+      return;
+    }
+    setBusyGroup(groupId);
+    setError(null);
+    try {
+      const r = await fetch(
+        `/api/social/publish/group/${encodeURIComponent(groupId)}`,
+        {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: '後台手動刪除（整組）' }),
+        }
+      );
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '刪除失敗');
+      alert(`已刪除群組 ${groupId}（${data.deleted} 則）`);
+      await load();
+    } catch (err: any) {
+      setError(err.message || '刪除失敗');
+    } finally {
+      setBusyGroup(null);
     }
   };
 
@@ -1250,6 +1976,47 @@ export default function SocialDraftsPage() {
           ))}
         </div>
 
+        {/* ── ⭐ 2026-12-29：依 tag（分類）篩選 ──
+         *
+         * Isaac：「web 加 tag 待核準, 作為分類」
+         * → tag 就是審核台的分類依據 → 要能依 tag 篩出「只看某一類」。
+         *
+         * ⚠️ 點同一個 tag 再一次 → 取消篩選（回到全部）。
+         */}
+        {tagStats.length > 0 && (
+          <div className="mb-5 flex flex-wrap items-center gap-2">
+            <span className="text-xs font-medium text-gray-500">
+              依分類篩選：
+            </span>
+            {tagStats.map(({ tag, count }) => (
+              <button
+                key={tag}
+                onClick={() => setTagFilter(tagFilter === tag ? null : tag)}
+                title={
+                  tagFilter === tag
+                    ? '再點一次取消篩選'
+                    : `只看有「${tag}」分類的貼文`
+                }
+                className={
+                  tagFilter === tag
+                    ? 'rounded-full bg-indigo-600 px-3 py-1 text-xs font-medium text-white'
+                    : 'rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-800 hover:bg-indigo-100'
+                }
+              >
+                #{tag} ({count})
+              </button>
+            ))}
+            {tagFilter && (
+              <button
+                onClick={() => setTagFilter(null)}
+                className="rounded-full border border-gray-300 bg-white px-3 py-1 text-xs text-gray-600 hover:bg-gray-50"
+              >
+                ✕ 清除篩選
+              </button>
+            )}
+          </div>
+        )}
+
         {error && (
           <div className="mb-4 rounded-md border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-800">
             {error}
@@ -1283,7 +2050,12 @@ export default function SocialDraftsPage() {
               const gInvalid =
                 !gRaw || Number.isNaN(gWhen.getTime()) || gWhen.getTime() < Date.now();
               // 群組內有未儲存修改 → 不能核准
-              const gDirty = g.jobs.some((j) => isDirty(j));
+              // ⚠️ ⭐ 2026-12-29：媒體（groupEdits）**或**文字（groupCaptionEdits）
+              //    任一邊有未儲存修改 → 都不能核准
+              //    （避免「核准時看到的」跟「實際發出去的」不一致）
+              const gDirty =
+                g.jobs.some((j) => isDirty(j)) ||
+                isGroupCaptionDirty(g.groupId);
 
               return (
                 <li
@@ -1781,13 +2553,90 @@ export default function SocialDraftsPage() {
                           排定時間無效或早於當下
                         </span>
                       )}
+                      {/* ── ⭐ 2026-12-29 Isaac：「對三平台貼文要可以刪除」 ──
+                       *
+                       * 單篇卡片有「刪除」按鈕，但群組卡片（三平台勾選那張）
+                       * 原本**完全沒有刪除入口**
+                       * → 實測 162 筆草稿裡 117 筆（72%）在群組裡
+                       * → Isaac 看到一張卡片代表三平台，卻沒辦法把整組刪掉。
+                       *
+                       * ⚠️ 這是 soft-close（後端只 UPDATE status → 'deleted'，
+                       *    caption / media / 簽章完整保留，可查可稽核）。
+                       * ⚠️ 群組內有 publishing / published 的 → 不可刪
+                       *    （那是已送出去的歷史）。
+                       */}
+                      {mainJobs.some(
+                        (j) =>
+                          j.status === 'publishing' || j.status === 'published'
+                      ) ? (
+                        <span
+                          className="rounded-md border border-gray-200 bg-gray-50 px-4 py-2 text-sm font-medium text-gray-400"
+                          title="發布中／已發布的貼文不可刪除 —— 那是已送出去的歷史"
+                        >
+                          不可刪除
+                        </span>
+                      ) : (
+                        <button
+                          onClick={() => removeGroup(g.groupId, mainJobs)}
+                          disabled={gBusy}
+                          className="rounded-md border border-red-300 bg-white px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                          title="把這則的三平台主貼與自回覆從佇列移除（資料仍保留在 DB）"
+                        >
+                          刪除這則（三平台）
+                        </button>
+                      )}
                     </div>
                   </div>
 
-                  {/* ── 各平台的文案（唯讀預覽，顯示字數） ── */}
+                  {/* ── ⭐ 2026-12-29 Isaac：「web 加 tag 待核準, 作為分類」 ──
+                   *
+                   * 群組卡片：tag 一次套用到群組內所有平台的主貼
+                   * （走 PATCH /api/social/publish/group/<groupId>/tags）
+                   * → 不用一個平台一個平台點。
+                   *
+                   * ⚠️ 已核准的平台不能改分類
+                   *    （否則「實際發出去的」與「核准時看到的」不一致）。
+                   */}
+                  <div className="mt-3">
+                    <TagEditor
+                      title="分類標籤（三平台一起套用）"
+                      tags={groupTagsValue(g.groupId, mainJobs)}
+                      readOnly={mainJobs.some((j) => j.status === 'approved')}
+                      saving={busyGroup === g.groupId}
+                      savingLabel="💾 儲存群組分類"
+                      dirty={isGroupTagDirty(g.groupId, mainJobs)}
+                      onToggle={(tag) => toggleGroupTag(g.groupId, mainJobs, tag)}
+                      onAddCustom={(raw) =>
+                        addCustomGroupTag(g.groupId, mainJobs, raw)
+                      }
+                      onSave={() => saveGroupTags(g.groupId)}
+                    />
+                  </div>
+
+                  {/* ── ⭐ 2026-12-29：各平台的文案（**可編輯**，顯示字數） ──
+                   *
+                   * 為什麼需要這個區塊
+                   * ------------------
+                   * Isaac：「web 的文字內容不能修改」
+                   *
+                   * 原本這裡是唯讀的 <p>{displayCaption(j.caption)}</p>
+                   * → 群組卡片（三平台勾選那張）完全沒有文字編輯 UI
+                   * → 單篇卡片能改文字、群組卡片不能
+                   * → 實測 162 筆草稿裡 117 筆帶 content_group_id（72%）都改不了。
+                   *
+                   * → 現在每個平台都有 textarea，改完按「儲存群組文字」一次寫入。
+                   *    （⚠️ 保留原有的字數、媒體張數、status 標籤資訊）
+                   */}
                   <div className="space-y-3">
                     {mainJobs.map((j) => {
-                      const jc = charLen(displayCaption(j.caption));
+                      // ⭐ 2026-12-29：顯示「目前編輯中的文字」
+                      //    （沒未儲存修改 → 退回伺服器版本，已剝掉 [TH] marker）
+                      const jCaption = groupCaptionValue(
+                        g.groupId,
+                        j.platform,
+                        j.caption
+                      );
+                      const jc = charLen(jCaption);
                       const jLimit = PLATFORM_LIMIT[j.platform];
                       const jOver = jc > jLimit.maxChars;
                       // ⭐ 2026-12-28：媒體張數要含 QR（QR 是最後一張圖）
@@ -1796,6 +2645,8 @@ export default function SocialDraftsPage() {
                       const jMedia = gGe
                         ? gGe.images.length + (gGe.qr ? 1 : 0)
                         : effectiveImages(j).length;
+                      // ⭐ 2026-12-29：已核准的平台不可編輯（比照單篇卡片）
+                      const jReadOnly = j.status === 'approved';
                       return (
                         <div
                           key={j.id}
@@ -1830,13 +2681,72 @@ export default function SocialDraftsPage() {
                               {j.status}
                             </span>
                           </div>
-                          <p className="whitespace-pre-wrap text-sm text-gray-800">
-                            {displayCaption(j.caption)}
-                          </p>
+                          {/* ⭐ 2026-12-29：唯讀預覽 → 可編輯 textarea */}
+                          <textarea
+                            value={jCaption}
+                            onChange={(ev) =>
+                              setGroupCaptionEdits((prev) => ({
+                                ...prev,
+                                [g.groupId]: {
+                                  ...(prev[g.groupId] ?? {}),
+                                  [j.platform]: ev.target.value,
+                                },
+                              }))
+                            }
+                            rows={6}
+                            readOnly={jReadOnly}
+                            className={
+                              jOver
+                                ? 'w-full rounded border border-red-400 bg-red-50 p-3 font-mono text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-red-300'
+                                : jReadOnly
+                                  ? 'w-full cursor-not-allowed rounded border border-gray-200 bg-gray-50 p-3 font-mono text-sm text-gray-500'
+                                  : 'w-full rounded border border-gray-300 bg-white p-3 font-mono text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-gray-300'
+                            }
+                            placeholder="貼文文字…"
+                          />
                         </div>
                       );
                     })}
                   </div>
+
+                  {/* ── ⭐ 2026-12-29：儲存群組文字 ── */}
+                  {(() => {
+                    const gCaptionDirty = isGroupCaptionDirty(g.groupId);
+                    const gCaptionSaving =
+                      savingGroupCaptionId === g.groupId;
+                    // 已核准的平台不能改（否則「實際發出去的」≠「核准時看到的」）
+                    const gHasApproved = mainJobs.some(
+                      (j) => j.status === 'approved'
+                    );
+                    return (
+                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                        <button
+                          onClick={() => saveGroupCaption(g.groupId)}
+                          disabled={
+                            !gCaptionDirty || gCaptionSaving || gHasApproved
+                          }
+                          className="rounded bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+                        >
+                          {gCaptionSaving
+                            ? '儲存中…'
+                            : '💾 儲存群組文字'}
+                        </button>
+                        {gCaptionDirty && (
+                          <span className="rounded bg-orange-100 px-2 py-1 text-[10px] font-medium text-orange-800">
+                            有未儲存的文字修改
+                          </span>
+                        )}
+                        {gHasApproved && (
+                          <span className="text-[10px] text-gray-500">
+                            部分平台已核准 → 不能再改文字（避免核准內容與實際不符）
+                          </span>
+                        )}
+                        <span className="text-[10px] text-gray-500">
+                          儲存後三個平台的文案會一起更新（不會發布）
+                        </span>
+                      </div>
+                    );
+                  })()}
 
                   {/* ── 自回覆（回覆鏈） ── */}
                   {replyJobs.length > 0 && (
@@ -2015,6 +2925,25 @@ export default function SocialDraftsPage() {
                       ⚠️ 2026-12-26 實測：Threads 的 500 是「字元」不是「位元組」——中文可放滿 500 字。
                       超過上限會被擋下（不會自動截斷）。
                     </p>
+                  </div>
+
+                  {/* ── ⭐ 2026-12-29 Isaac：「web 加 tag 待核準, 作為分類」 ──
+                   *
+                   * 單篇卡片：tag 編輯（走 PATCH /api/social/publish/<id>/tags）
+                   * ⚠️ 已核准的貼文只能唯讀顯示（不能改）。
+                   */}
+                  <div className="mb-4">
+                    <TagEditor
+                      title="分類標籤"
+                      tags={jobTagsValue(job)}
+                      readOnly={job.status === 'approved'}
+                      saving={savingTagJobId === job.id}
+                      savingLabel="💾 儲存分類"
+                      dirty={isTagDirty(job)}
+                      onToggle={(tag) => toggleJobTag(job, tag)}
+                      onAddCustom={(raw) => addCustomJobTag(job, raw)}
+                      onSave={() => saveJobTags(job)}
+                    />
                   </div>
 
                   {/* ⭐ 配圖（可替換／刪除／調順序） */}

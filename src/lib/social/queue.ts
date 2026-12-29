@@ -27,6 +27,8 @@ import {
 import { checkGroupConstraints } from './platform-constraints';
 // ⭐ 2026-12-28：媒體型別判斷的單一事實來源（副檔名 + 素材 route 兩種形態）
 import { isVideoAssetUrl } from './media-kind';
+// ⭐ 2026-12-29：貼文文字的共用處理（剝 marker + 算字元數）—— 單一事實來源
+import { DRAFT_MARKER, stripDraftMarker } from './caption';
 
 export type PublishStatus =
   | 'draft'
@@ -80,6 +82,12 @@ export interface PublishJob {
    *   'culture' = 文化／知識篇（主力）；'product' = 產品篇（含 QR Code）。
    */
   content_type: string;
+  /**
+   * ⭐ 2026-12-29 Isaac：「web 加 tag 待核準, 作為分類」
+   *   分類標籤（例如「港式暗語」「產品」「新品」「過年」）。
+   *   一則草稿可以掛多個 tag；審核台可依 tag 篩選。
+   */
+  tags: string[];
   caption: string;
   status: PublishStatus;
   attempts: number;
@@ -211,6 +219,7 @@ const JOB_COLUMNS = `
   approved_at, published_at, scheduled_for, reply_to_job_id,
   media_urls, qr_code_url, content_type,
   reply_after_seconds, reply_style, content_signature, content_group_id,
+  tags,
   created_at, updated_at`;
 
 /** 確保佇列表存在(冪等)。 */
@@ -299,8 +308,24 @@ export async function ensurePublishTable(): Promise<void> {
     `ALTER TABLE social_publish_jobs
        ADD COLUMN IF NOT EXISTS content_group_id TEXT`
   );
+  // ⭐ 2026-12-29 Isaac：「web 加 tag 待核準, 作為分類」
+  //    → 每則草稿可以掛多個 tag（例如「港式暗語」「產品」「新品」）
+  //    → 審核台可以依 tag 篩選／分類
+  //
+  //    用 TEXT[]（陣列）而非關聯表：
+  //    - tag 數量少、沒有跨貼文統計需求 → 陣列最省事
+  //    - 一張草稿多個 tag 是常態（「暗語」＋「三平台」）
+  //    - 不需要 JOIN、不需要額外的 table
   await pool.query(
-    `CREATE INDEX IF NOT EXISTS idx_social_jobs_group
+    `ALTER TABLE social_publish_jobs
+       ADD COLUMN IF NOT EXISTS tags TEXT[] DEFAULT '{}'::text[]`
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_social_jobs_tags
+       ON social_publish_jobs USING GIN (tags)`
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_social_publish_jobs_group
        ON social_publish_jobs (content_group_id)
        WHERE content_group_id IS NOT NULL`
   );
@@ -453,6 +478,10 @@ export function normalizeJob(row: Record<string, unknown>): PublishJob {
         : Number(row.reply_after_seconds),
     reply_style: row.reply_style ? String(row.reply_style) : null,
     content_group_id: row.content_group_id ? String(row.content_group_id) : null,
+    // ⭐ 2026-12-29：tags（TEXT[]）→ 一律轉成 string[]
+    tags: Array.isArray(row.tags)
+      ? (row.tags as unknown[]).map((v) => String(v)).filter(Boolean)
+      : [],
     // ⚠️ timestamp 一律轉 ISO 字串（見上方說明）
     scheduled_for: ts(row.scheduled_for),
     approved_at: ts(row.approved_at),
@@ -708,6 +737,123 @@ export async function listGroupJobs(
 }
 
 /**
+ * ⭐ 2026-12-29 Isaac：「web 加 tag 待核準, 作為分類」
+ *
+ * 設定一則草稿的分類標籤。
+ *
+ * ⚠️ 安全語質（與 updateDraft 相同）：
+ *   - 只改 status='draft' / 'rejected' 的 job
+ *     （已 approved 的不能改 → 否則「實際發出去的」與「核准時看到的」不一致）
+ *   - 回覆鏈（reply_to_job_id IS NOT NULL）**不參與**
+ *     （自回覆跟著主貼走，不需要自己的分類）
+ *
+ * @param tags 分類標籤（空字串會被濾掉、trim、去重）
+ */
+export async function updateJobTags(
+  id: number,
+  tags: string[]
+): Promise<{ ok: boolean; id: number; tags: string[]; reason?: string }> {
+  await ensurePublishTable();
+
+  const clean = Array.from(
+    new Set(
+      tags
+        .map((t) => (typeof t === 'string' ? t.trim() : ''))
+        .filter((t) => t !== '')
+    )
+  ).slice(0, 20);
+
+  const { rows } = await pool.query(
+    `UPDATE social_publish_jobs
+        SET tags = $2::text[], updated_at = NOW()
+      WHERE id = $1
+        AND status IN ('draft', 'rejected')
+      RETURNING id`,
+    [id, clean]
+  );
+
+  if (rows.length === 0) {
+    const { rows: cur } = await pool.query(
+      `SELECT status FROM social_publish_jobs WHERE id = $1`,
+      [id]
+    );
+    if (cur.length === 0) {
+      return { ok: false, id, tags: [], reason: `找不到 job ${id}` };
+    }
+    return {
+      ok: false,
+      id,
+      tags: [],
+      reason: `#${id} 狀態為 ${cur[0].status}，不可設定分類`,
+    };
+  }
+
+  return { ok: true, id, tags: clean };
+}
+
+/**
+ * ⭐ 2026-12-29 Isaac：「對三平台貼文要可以刪除」
+ *
+ * 一次軟關閉**整個群組**（同一則內容的三平台主貼 + 其自回覆鏈）。
+ *
+ * 為什麼需要
+ * ----------
+ * 單篇卡片有「刪除」按鈕（走 DELETE /api/social/publish/<id>），
+ * 但群組卡片（三平台勾選那張）**完全沒有刪除入口**
+ * → 而實測 162 筆草稿裡 117 筆（72%）在群組裡
+ * → Isaac 看到的是一張卡片代表三平台，卻沒辦法整組刪掉。
+ *
+ * ⚠️ 甘田紅線：一律 UPDATE + soft-close，**禁止 DELETE 資料**
+ *    → status → 'deleted'，caption / media / 簽章完整保留。
+ *
+ * 安全語質（與 softDeleteJob 相同）：
+ *   - draft / rejected / needs_review / approved → 可刪
+ *     （approved = 取消排程 + 軟關閉）
+ *   - publishing / published → **不可刪**（已送出去的歷史）
+ *   - 回覆鏈**要一起刪**（主貼都沒了，自回覆留著沒意義）
+ */
+export async function softDeleteGroup(
+  groupId: string,
+  reason?: string
+): Promise<{
+  ok: boolean;
+  groupId: string;
+  deleted: number;
+  skipped: number;
+  results: Array<{ id: number; platform: string; ok: boolean; reason?: string }>;
+}> {
+  await ensurePublishTable();
+
+  const jobs = await listGroupJobs(groupId);
+  const results: Array<{
+    id: number;
+    platform: string;
+    ok: boolean;
+    reason?: string;
+  }> = [];
+  let deleted = 0;
+  let skipped = 0;
+
+  for (const job of jobs) {
+    const res = await softDeleteJob(job.id, reason);
+    if (res.ok) {
+      deleted += 1;
+      results.push({ id: job.id, platform: job.platform, ok: true });
+    } else {
+      skipped += 1;
+      results.push({
+        id: job.id,
+        platform: job.platform,
+        ok: false,
+        reason: res.reason ?? '失敗',
+      });
+    }
+  }
+
+  return { ok: skipped === 0, groupId, deleted, skipped, results };
+}
+
+/**
  * ⭐ 2026-12-28：一次改**整個群組**的媒體（配圖 / QR / 影片）。
  *
  * 為什麼需要
@@ -778,6 +924,119 @@ export async function updateGroupMedia(
 
     try {
       await updateDraft(job.id, input);
+      updated += 1;
+      results.push({ id: job.id, platform: job.platform, ok: true });
+    } catch (e) {
+      skipped += 1;
+      results.push({
+        id: job.id,
+        platform: job.platform,
+        ok: false,
+        reason: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
+
+  return { updated, skipped, results };
+}
+
+/**
+ * ⭐ 2026-12-29：一次改**整個群組**的貼文文字（三平台文案）。
+ *
+ * 為什麼需要
+ * ----------
+ * 審核台的**群組卡片**（三平台勾選那張）原本完全沒有文字編輯 UI
+ * → 只有唯讀的 <p>{displayCaption(j.caption)}</p>
+ * → 單篇卡片能改文字，群組卡片不能 → Isaac 回報「web 的文字內容不能修改」。
+ *
+ * 實測：162 筆草稿裡有 117 筆帶 content_group_id（72%）→ 這 72% 都改不了。
+ *
+ * ⚠️ 群組內各平台的文案**可能不同**
+ *   - Threads 用精簡版、Facebook / Instagram 用完整版（內容池的 distribution 機制）
+ *   - 或三平台本來就是同一份文案（同一則內容建三筆 job，常見情況）
+ *
+ * → 所以第二個參數可以給：
+ *   - `string` → 一次套用到所有平台的主貼（同一份文案的情況）
+ *   - `Record<platform, string>` → 每個平台各自寫入自己的字（文案不同的情況）
+ *
+ * 安全語質（與 updateGroupMedia / updateDraft 相同）：
+ *   - 只改 status='draft' / 'rejected' 的主貼
+ *     （已 approved 的不能改 → 否則「實際發出去的」與「核准時看到的」不一致）
+ *   - 回覆鏈（reply_to_job_id IS NOT NULL）**不參與**
+ *     （自回覆一律是純文字，見 reply-chain.ts）
+ *
+ * ⚠️ 這裡**不會**發布任何東西 → 改完還是要另外 approve。
+ *
+ * @param groupId 群組 id
+ * @param caption 統一文案（字串）或分平台文案（platform → 文案）
+ * @returns 每個 job 的結果（成功 / 跳過 + 原因）
+ */
+export async function updateGroupCaption(
+  groupId: string,
+  caption: string | Record<string, string>
+): Promise<{
+  updated: number;
+  skipped: number;
+  results: Array<{
+    id: number;
+    platform: string;
+    ok: boolean;
+    reason?: string;
+  }>;
+}> {
+  await ensurePublishTable();
+
+  const jobs = await listGroupJobs(groupId);
+  const results: Array<{
+    id: number;
+    platform: string;
+    ok: boolean;
+    reason?: string;
+  }> = [];
+  let updated = 0;
+  let skipped = 0;
+
+  for (const job of jobs) {
+    // 回覆鏈不參與（自回覆是純文字）
+    if (job.reply_to_job_id) {
+      skipped += 1;
+      continue;
+    }
+    // 已核准的不改（可能已被 dispatcher 取走）
+    if (job.status !== 'draft' && job.status !== 'rejected') {
+      skipped += 1;
+      results.push({
+        id: job.id,
+        platform: job.platform,
+        ok: false,
+        reason: `狀態為 ${job.status}，不可編輯`,
+      });
+      continue;
+    }
+
+    // 這個平台要寫入的文字
+    // ⚠️ 分平台模式時，若該平台沒有對應的文案 → 跳過（不要誤寫別平台的字）
+    let text: string | undefined;
+    if (typeof caption === 'string') {
+      text = caption;
+    } else {
+      const v = caption[job.platform];
+      if (typeof v === 'string') text = v;
+    }
+    if (text === undefined) {
+      skipped += 1;
+      results.push({
+        id: job.id,
+        platform: job.platform,
+        ok: false,
+        reason: '沒有這個平台的文案，未修改',
+      });
+      continue;
+    }
+
+    try {
+      // ⚠️ 傳「乾淨文字」即可 → updateDraft 會自己處理 [TH] marker 的保留／補回
+      await updateDraft(job.id, { caption: text });
       updated += 1;
       results.push({ id: job.id, platform: job.platform, ok: true });
     } catch (e) {
@@ -1042,7 +1301,16 @@ export function validateForApproval(
     Partial<Pick<PublishJob, 'media_urls' | 'qr_code_url'>>,
   scheduledFor?: Date | null
 ): { ok: boolean; reason?: string } {
-  const hasCaption = !!(job.caption ?? '').trim();
+  // ⚠️ 2026-12-29 修正：**必須先剝掉排程 marker 再判斷有沒有文字。**
+  //
+  //   原本寫 `!!(job.caption ?? '').trim()` → 對 caption = '[TH] ' 會回傳 true
+  //   （因為 '[TH] '.trim() = '[TH]' 不是空字串）
+  //   → 一則「貼文文字已經被清空、只剩 marker」的草稿會被當成**有文字**
+  //   → validateForApproval 放行 → 發出去的是一則空白貼文。
+  //
+  //   實測：把 '[TH] 原本的文字' 清空後，DB 裡存的是 '[TH] '（marker 保留）
+  //   → 必須用 stripDraftMarker() 判斷才對。
+  const hasCaption = !!stripDraftMarker(job.caption ?? '').trim();
   // ⚠️ 2026-12-26：媒體要看三個地方，不是只看 media_url。
   //   media_urls 是「最終輪播順序」的單一事實來源（createDraft / updateDraft
   //   都用它），有些草稿只填 media_urls 而 media_url 沒同步到 → 誤判「沒媒體」。
@@ -1213,24 +1481,17 @@ export interface UpdateDraftInput {
 }
 
 /**
- * 排程冪等 marker（內部標記，不是貼文內容）。
+ * 排程冪等 marker（內部標記，不是貼文內容）的剝除邏輯。
  *
- * scripts/threads-daily-schedule.ts 靠 `caption.startsWith('[TH]')`
- * 判斷「今天的草稿已經建過了」→ 編輯時**不能**把它弄掉，
- * 否則排程隔天會重複建立草稿。
+ * ⭐ 2026-12-29：實作搬到 `caption.ts`（單一事實來源）。
+ *    這裡保留轉呼叫 + re-export，避免其他檔案的 import 全部要改。
  *
- * ⚠️ 但它也**絕不能**出現在對外的貼文文字中 → dispatcher 層會剝掉它。
+ * ⚠️ marker 的意義（scripts/threads-daily-schedule.ts 靠它做冪等）：
+ *    `caption.startsWith('[TH]')` → 編輯時**不能**把它弄掉，
+ *    否則排程隔天會重複建立草稿。
+ *    但它也**絕不能**出現在對外的貼文文字中 → dispatcher 層會剝掉它。
  */
-const DRAFT_MARKER = '[TH]';
-
-/** 剝掉排程 marker，只留真正的貼文文字。 */
-export function stripDraftMarker(caption: string | null | undefined): string {
-  const src = caption ?? '';
-  if (src.startsWith(DRAFT_MARKER)) {
-    return src.slice(DRAFT_MARKER.length).replace(/^\s+/, '');
-  }
-  return src;
-}
+export { DRAFT_MARKER, stripDraftMarker } from './caption';
 
 /**
  * 這個網址是不是影片（不是圖片）。

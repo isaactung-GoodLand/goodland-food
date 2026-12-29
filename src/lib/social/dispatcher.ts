@@ -759,7 +759,10 @@ export async function dispatchPublishes(
         const hasMedia =
           !!job.media_url ||
           (Array.isArray(job.media_urls) && job.media_urls.length > 0);
-        const hasText = !!(job.caption ?? '').trim();
+        // ⚠️ 2026-12-29 修正：**必須先剝掉排程 marker 再判斷有沒有文字。**
+        //   原本寫 `!!(job.caption ?? '').trim()` → 對 caption = '[TH] ' 回傳 true
+        //   → 「文字已被清空、只剩 marker」的草稿會被當成有文字而發出去（空白貼文）。
+        const hasText = !!stripDraftMarker(job.caption ?? '').trim();
         if (!hasMedia && !hasText) {
           const detail = '缺少內容（caption 與媒體皆為空）';
           await setNeedsReview(job.id, detail);

@@ -15,7 +15,18 @@ import { pool } from '@/lib/db';
 import { createDraft, updateGroupMedia, updateDraft } from '@/lib/social/queue';
 import { resolveJobMedia } from '@/lib/social/job-media';
 
+/**
+ * ⚠️ 兩個 describe（lib 層 / route 層）**必須各用各的 GROUP_ID**。
+ *
+ * 🔴 2026-12-29 修掉的真 bug（測試層，不是產品層）：
+ *   兩個 describe 共用同一個 GROUP_ID → 第二個 describe 的 beforeAll
+ *   會 cleanup() + seedGroupDrafts() → 把第一個 describe 已經寫好的媒體清掉重建
+ *   → 第一個 describe 的「Bug C」讀到全新空草稿 → media.images = []
+ *   → 誤報成產品壞掉。
+ *   → 兩邊各用獨立 group id，互不干擾。
+ */
 const GROUP_ID = 'test-group-media-20261228';
+const GROUP_ID_ROUTE = 'test-group-media-route-20261228';
 
 /**
  * 每次執行 unique 的 tag。
@@ -26,9 +37,31 @@ const GROUP_ID = 'test-group-media-20261228';
  */
 const RUN_TAG = Math.random().toString(36).slice(2, 10);
 
-const IMG = 'https://goodland-food.vercel.app/api/social/media/10';
-const IMG2 = 'https://goodland-food.vercel.app/api/social/media/9';
+/**
+ * 🔴 2026-12-29 修正（測試層）：配圖網址**不能寫死素材 id**。
+ *
+ * 原本寫死 `/api/social/media/10` → 但測試庫的 social_media_assets.id 是 SERIAL，
+ * 每次跑測試都會插入新的 mp4 素材 → 某次剛好 id=10 是「影片」→
+ * resolveJobMedia 查 DB 的 mime_type → 判定成影片 → media.video 非 null
+ * → 「Bug C」誤報失敗。
+ *
+ * → 改成在測試庫自己 seed 兩筆「圖片」素材，用它們的真實 id 組網址。
+ */
+let IMG = '';
+let IMG2 = '';
 const QR = 'https://goodland-food.vercel.app/threads/qr_shopee.png';
+
+/** 在測試庫塞一筆 png 圖片素材 → 回傳它的公開網址 */
+async function seedImageAsset(filename: string): Promise<string> {
+  await ensureMediaAssetsTable();
+  const { rows } = await pool.query(
+    `INSERT INTO social_media_assets (filename, mime_type, size_bytes, data)
+     VALUES ($1, 'image/png', 4, $2)
+     RETURNING id`,
+    [filename, Buffer.from([0x89, 0x50, 0x4e, 0x47])]
+  );
+  return `https://goodland-food.vercel.app/api/social/media/${rows[0].id}`;
+}
 
 /**
  * 🔴 影片素材網址**沒有副檔名**（`/api/social/media/<id>`）
@@ -38,7 +71,7 @@ const QR = 'https://goodland-food.vercel.app/threads/qr_shopee.png';
 let VIDEO = '';
 
 /** 在測試庫塞一筆 mp4 素材 → 回傳它的公開網址 */
-async function seedVideoAsset(): Promise<string> {
+async function ensureMediaAssetsTable() {
   await pool.query(
     `CREATE TABLE IF NOT EXISTS social_media_assets (
        id          SERIAL      PRIMARY KEY,
@@ -49,6 +82,10 @@ async function seedVideoAsset(): Promise<string> {
        created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
      )`
   );
+}
+
+async function seedVideoAsset(): Promise<string> {
+  await ensureMediaAssetsTable();
   // 真實 mp4 的 ftyp box（magic number 必須對 → saveMediaAsset 才會收）
   const mp4 = Buffer.concat([
     Buffer.from([0x00, 0x00, 0x00, 0x18]),
@@ -71,17 +108,24 @@ async function cleanup() {
   );
 }
 
+async function cleanupRoute() {
+  await pool.query(
+    `DELETE FROM social_publish_jobs WHERE content_group_id = $1`,
+    [GROUP_ID_ROUTE]
+  );
+}
+
 /**
  * 建立三平台的群組草稿（同一個 content_group_id）。
  *
  * ⚠️ 兩個 describe 都用這支 → 各自的 beforeAll 呼叫它 → 互不干擾。
  */
-async function seedGroupDrafts(): Promise<number[]> {
+async function seedGroupDrafts(groupId: string = GROUP_ID): Promise<number[]> {
   const ids: number[] = [];
   for (const platform of ['threads', 'facebook', 'instagram'] as const) {
     const job = await createDraft({
       platform,
-      target_account_id: `${GROUP_ID}-${RUN_TAG}-${platform}`,
+      target_account_id: `${groupId}-${RUN_TAG}-${platform}`,
       caption: '[TH] 測試群組媒體更新',
       media_urls: [],
       qr_code_url: null,
@@ -89,7 +133,7 @@ async function seedGroupDrafts(): Promise<number[]> {
     ids.push(job.id);
     await pool.query(
       `UPDATE social_publish_jobs SET content_group_id = $1 WHERE id = $2`,
-      [GROUP_ID, job.id]
+      [groupId, job.id]
     );
   }
   return ids;
@@ -99,6 +143,8 @@ describe('群組媒體更新（Bug A：群組卡片沒有媒體編輯 UI）', ()
   beforeAll(async () => {
     await cleanup();
     VIDEO = await seedVideoAsset();
+    IMG = await seedImageAsset('test-shot-a.png');
+    IMG2 = await seedImageAsset('test-shot-b.png');
     await seedGroupDrafts();
   });
 
@@ -266,16 +312,18 @@ describe('PATCH /api/social/publish/group/<id>/media（路由層）', () => {
     // route 的授權走 ADMIN_API_KEY 或 admin_session cookie
     // → 測試時設一個 key（isAdminAuthorized 會讀 process.env）
     process.env.ADMIN_API_KEY = process.env.ADMIN_API_KEY ?? 'test-key';
-    await cleanup();
-    await seedGroupDrafts();
+    await cleanupRoute();
+    IMG = await seedImageAsset('test-route-shot-a.png');
+    IMG2 = await seedImageAsset('test-route-shot-b.png');
+    await seedGroupDrafts(GROUP_ID_ROUTE);
   });
 
   afterAll(async () => {
-    await cleanup();
+    await cleanupRoute();
   });
 
   it('帶 https 配圖 → 三平台都更新成功', async () => {
-    const res = await callPatch(GROUP_ID, {
+    const res = await callPatch(GROUP_ID_ROUTE, {
       media_urls: [IMG, IMG2],
       qr_code_url: QR,
     });
@@ -288,7 +336,7 @@ describe('PATCH /api/social/publish/group/<id>/media（路由層）', () => {
     const { rows } = await pool.query(
       `SELECT media_urls, qr_code_url FROM social_publish_jobs
         WHERE content_group_id = $1 AND reply_to_job_id IS NULL`,
-      [GROUP_ID]
+      [GROUP_ID_ROUTE]
     );
     expect(rows).toHaveLength(3);
     for (const row of rows) {
@@ -298,7 +346,7 @@ describe('PATCH /api/social/publish/group/<id>/media（路由層）', () => {
   });
 
   it('非 https 網址 → 400（擋掉）', async () => {
-    const res = await callPatch(GROUP_ID, {
+    const res = await callPatch(GROUP_ID_ROUTE, {
       media_urls: ['http://insecure.example.com/a.jpg'],
     });
     expect(res.status).toBe(400);
@@ -307,7 +355,7 @@ describe('PATCH /api/social/publish/group/<id>/media（路由層）', () => {
   });
 
   it('影片網址當配圖 → 400（擋掉）', async () => {
-    const res = await callPatch(GROUP_ID, {
+    const res = await callPatch(GROUP_ID_ROUTE, {
       media_urls: ['https://goodland-food.vercel.app/threads/clip.mp4'],
     });
     expect(res.status).toBe(400);
@@ -316,18 +364,18 @@ describe('PATCH /api/social/publish/group/<id>/media（路由層）', () => {
   });
 
   it('沒帶任何欄位 → 400', async () => {
-    const res = await callPatch(GROUP_ID, {});
+    const res = await callPatch(GROUP_ID_ROUTE, {});
     expect(res.status).toBe(400);
   });
 
   it('刪除 QR（傳 null）→ 真的被清掉', async () => {
-    const res = await callPatch(GROUP_ID, { qr_code_url: null });
+    const res = await callPatch(GROUP_ID_ROUTE, { qr_code_url: null });
     expect(res.status).toBe(200);
 
     const { rows } = await pool.query(
       `SELECT qr_code_url FROM social_publish_jobs
         WHERE content_group_id = $1 AND reply_to_job_id IS NULL`,
-      [GROUP_ID]
+      [GROUP_ID_ROUTE]
     );
     for (const row of rows) {
       expect(row.qr_code_url).toBeNull();
@@ -339,7 +387,7 @@ describe('PATCH /api/social/publish/group/<id>/media（路由層）', () => {
     delete process.env.ADMIN_API_KEY;
     try {
       const req = new Request(
-        `https://goodland-food.vercel.app/api/social/publish/group/${GROUP_ID}/media`,
+        `https://goodland-food.vercel.app/api/social/publish/group/${GROUP_ID_ROUTE}/media`,
         {
           method: 'PATCH',
           headers: { 'content-type': 'application/json' },
@@ -347,7 +395,7 @@ describe('PATCH /api/social/publish/group/<id>/media（路由層）', () => {
         }
       );
       const res = await groupMediaPatch(req as any, {
-        params: Promise.resolve({ groupId: GROUP_ID }),
+        params: Promise.resolve({ groupId: GROUP_ID_ROUTE }),
       });
       expect(res.status).toBe(401);
     } finally {
