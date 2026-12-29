@@ -19,6 +19,12 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+// ⭐ 2026-12-29：排定時間的合理性檢查（單一事實來源，server + client 共用）
+//   → 擋掉「Chrome datetime-local 打字打壞 → 垃圾值寫進正式庫」
+import {
+  looksLikeValidScheduleInput,
+  validateScheduledFor,
+} from '@/lib/social/schedule-guard';
 
 interface DraftJob {
   id: number;
@@ -922,19 +928,43 @@ export default function SocialDraftsPage() {
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || '群組核准失敗');
       const failed = (data.results || []).filter((x: any) => !x.ok);
-      alert(
-        failed.length > 0
-          ? `⚠️ 已核准 ${data.approved} 則，但有 ${failed.length} 則被擋：\n` +
-              failed
-                .map((f: any) => `#${f.id} ${f.platform}: ${f.reason}`)
-                .join('\n')
-          : `✓ 已核准 ${data.approved} 則（${platforms
-              .map((p) => PLATFORM_LABEL[p])
-              .join(' / ')}）` +
-              (data.approvedReplies > 0
-                ? `，含 ${data.approvedReplies} 則自回覆`
-                : '')
-      );
+      // ⭐ 2026-12-29：回報要說清楚「這次到底發生什麼事」
+      //   實測事故：畫面只顯示「已核准 0 則」→ Isaac 以為失敗了
+      //   但 DB 裡三筆其實都是 approved（他上一輪就核准過）
+      //   → 現在分成三段：本次核准 / 早就核准 / 真的被擋
+      const approvedNow = data.approved || 0;
+      const alreadyApproved = data.alreadyApproved ?? 0; // 數量
+      // ⚠️ 「早就核准」不在 results 裡（維持 results 的契約）
+      //   → results 裡的 !ok 全都是「真的被擋」
+      const blocked = failed;
+      const lines: string[] = [];
+      if (approvedNow > 0) {
+        lines.push(
+          `✓ 已核准 ${approvedNow} 則（${platforms
+            .map((p) => PLATFORM_LABEL[p])
+            .join(' / ')}）`
+        );
+        if (data.approvedReplies > 0) {
+          lines.push(`，含 ${data.approvedReplies} 則自回覆`);
+        }
+      }
+      if (alreadyApproved > 0) {
+        lines.push(
+          `ℹ️ 另有 ${alreadyApproved} 則先前就已核准（排定時間未被更動）`
+        );
+      }
+      if (approvedNow === 0 && alreadyApproved === 0 && blocked.length === 0) {
+        lines.push('✓ 沒有需要核准的貼文');
+      }
+      if (blocked.length > 0) {
+        lines.push(
+          `⚠️ 有 ${blocked.length} 則被擋：\n` +
+            blocked
+              .map((f: any) => `#${f.id} ${f.platform}: ${f.reason}`)
+              .join('\n')
+        );
+      }
+      alert(lines.join('\n'));
       await load();
     } catch (e: any) {
       setError(e.message || '群組核准失敗');
@@ -1799,6 +1829,20 @@ export default function SocialDraftsPage() {
         setError('排定時間不得早於當下');
         return;
       }
+      // 🔴 2026-12-29：擋掉「打字打壞」與「未來太遠」的時間
+      //   實測事故：Chrome 的 datetime-local 分段輸入框把「2027/1/1 08:30」
+      //   整串吃進年份段 → 值變成 0711-02-02 → 核准時被寫成 2028-02-01
+      const guard = validateScheduledFor(when);
+      if (!guard.ok) {
+        setError(guard.reason ?? '排定時間不合理');
+        return;
+      }
+      if (!looksLikeValidScheduleInput(raw ?? '').ok) {
+        setError(
+          '排定時間格式不正確 —— 請在「年」「月」「日」「時」「分」各欄分別輸入（不要一次打整串）'
+        );
+        return;
+      }
     }
 
     // ⭐ 2026-12-27：核准主貼會**連帶核准它的自回覆鏈** → 先告知數量
@@ -2049,6 +2093,14 @@ export default function SocialDraftsPage() {
               const gWhen = new Date(gRaw);
               const gInvalid =
                 !gRaw || Number.isNaN(gWhen.getTime()) || gWhen.getTime() < Date.now();
+              // 🔴 2026-12-29：即時擋掉「打字打壞」的排程時間
+              //   實測事故：Chrome 的 datetime-local 分段輸入框，
+              //   把「2027/1/1 08:30」整串吃進年份段 → 值變成 0711-02-02
+              //   → 核准時被寫成 2028-02-01，貼文排到兩年後永不發
+              //   → 這裡在按下核准之前就顯示警告（後端也有一道硬閘門）
+              const gGuard = validateScheduledFor(gWhen);
+              const gTooFar = !gInvalid && !gGuard.ok;
+              const gFormatBad = !gInvalid && !looksLikeValidScheduleInput(gRaw);
               // 群組內有未儲存修改 → 不能核准
               // ⚠️ ⭐ 2026-12-29：媒體（groupEdits）**或**文字（groupCaptionEdits）
               //    任一邊有未儲存修改 → 都不能核准
@@ -2533,6 +2585,8 @@ export default function SocialDraftsPage() {
                         disabled={
                           gBusy ||
                           gInvalid ||
+                          gTooFar ||
+                          gFormatBad ||
                           gDirty ||
                           selected.length === 0 ||
                           (constraint && !constraint.ok)
@@ -2551,6 +2605,23 @@ export default function SocialDraftsPage() {
                       {gInvalid && (
                         <span className="text-xs text-red-600">
                           排定時間無效或早於當下
+                        </span>
+                      )}
+                      {/* 🔴 2026-12-29：打字打壞的排程時間 → 明確提示
+                       *
+                       * 實測事故：Chrome 的 datetime-local 分段輸入框，
+                       * 把「2027/1/1 08:30」整串吃進年份段 → 值變成 0711-02-02
+                       * → 核准時被寫成 2028-02-01（兩年後）→ 貼文永遠不會發
+                       * → 這裡即時擋下並說明要怎麼改 */}
+                      {gFormatBad && (
+                        <span className="text-xs text-red-600">
+                          ⚠️ 排定時間格式不正確 —— 請在「年」「月」「日」
+                          「時」「分」各欄分別輸入（不要一次打整串）
+                        </span>
+                      )}
+                      {gTooFar && (
+                        <span className="text-xs text-red-600">
+                          ⚠️ {gGuard.reason}
                         </span>
                       )}
                       {/* ── ⭐ 2026-12-29 Isaac：「對三平台貼文要可以刪除」 ──

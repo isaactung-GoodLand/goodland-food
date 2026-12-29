@@ -29,6 +29,9 @@ import { checkGroupConstraints } from './platform-constraints';
 import { isVideoAssetUrl } from './media-kind';
 // ⭐ 2026-12-29：貼文文字的共用處理（剝 marker + 算字元數）—— 單一事實來源
 import { DRAFT_MARKER, stripDraftMarker } from './caption';
+// ⭐ 2026-12-29：排定時間的合理性檢查（單一事實來源）
+//    → 擋掉「Chrome datetime-local 打字打壞 → 垃圾值寫進正式庫」這類事故
+import { validateScheduledFor } from './schedule-guard';
 
 export type PublishStatus =
   | 'draft'
@@ -517,6 +520,14 @@ export async function approve(
     if (scheduledFor.getTime() < Date.now() - 1000) {
       throw new Error('排定時間不得早於當下');
     }
+    // 🔴 2026-12-29：加「未來時間上限」檢查
+    //   實測事故：Chrome 的 datetime-local 輸入框把「2027/1/1 08:30」整串
+    //   吃進年份段 → 值變成 0711-02-02 → 核准時變成 2028-02-01
+    //   → 原本只有「不得早於當下」→ 垃圾值靜默寫進正式庫
+    const guard = validateScheduledFor(scheduledFor);
+    if (!guard.ok) {
+      throw new Error(guard.reason ?? '排定時間不合理');
+    }
   }
 
   const { rows } = await pool.query(
@@ -559,12 +570,17 @@ export async function approveReplyChain(
   mainJobId: number
 ): Promise<number[]> {
   await ensurePublishTable();
+  // 🔴 2026-12-29：撈 `draft` **和** `rejected`
+  //   實測事故：IG 的自回覆被 Isaac 退回（status='rejected'）後，
+  //   主貼再核准時 → 這裡只撈 draft → 永遠撈不到 → 自回覆永遠不會發
+  //   （實測：#5284 / #5285 是 rejected，IG 主貼 #5283 卻是 approved）
+  //   → rejected 的語意是「人工退回、可再送出」→ 應該能重新核准
   const { rows } = await pool.query(
     `UPDATE social_publish_jobs
         SET status = 'approved', approved_at = NOW(), updated_at = NOW(),
             last_error = NULL
       WHERE reply_to_job_id = $1
-        AND status = 'draft'
+        AND status IN ('draft', 'rejected')
       RETURNING id`,
     [mainJobId]
   );
@@ -1085,6 +1101,16 @@ export async function approveGroup(
     platform: string;
     ok: boolean;
     reason?: string;
+    /** ⭐ 2026-12-29：這一筆原本就是什麼狀態（draft/rejected） */
+    previousStatus?: string;
+    /** ⭐ 2026-12-29：實際寫進 DB 的排定時間（ISO） */
+    scheduledFor?: string | null;
+  }>;
+  /** ⭐ 2026-12-29：本次沒動作、但狀態已是 approved 的主貼 */
+  alreadyApproved: Array<{
+    id: number;
+    platform: string;
+    scheduledFor?: string | null;
   }>;
 }> {
   await ensurePublishTable();
@@ -1096,6 +1122,17 @@ export async function approveGroup(
     platform: string;
     ok: boolean;
     reason?: string;
+    /** ⭐ 2026-12-29：這一筆原本就是什麼狀態（draft/rejected/approved…） */
+    previousStatus?: string;
+    /** ⭐ 2026-12-29：實際寫進 DB 的排定時間（ISO） */
+    scheduledFor?: string | null;
+  }> = [];
+  // ⭐ 2026-12-29：本次「沒有動作」但狀態已是 approved 的主貼
+  //   → 獨立清單回報（不放進 results，維持 results 的契約）
+  const alreadyApproved: Array<{
+    id: number;
+    platform: string;
+    scheduledFor?: string | null;
   }> = [];
   let approved = 0;
   let skipped = 0;
@@ -1159,7 +1196,7 @@ export async function approveGroup(
           reason: check.reason,
         });
       }
-      return { approved: 0, skipped: targetJobs.length, results };
+      return { approved: 0, skipped: targetJobs.length, results, alreadyApproved };
     }
   }
 
@@ -1173,9 +1210,25 @@ export async function approveGroup(
       skipped += 1;
       continue;
     }
-    // 只處理 draft / rejected（已核准的不重複處理）
+    // ⭐ 2026-12-29：已核准的**要明確回報**，不能靜靜跳過
+    //   實測事故：Isaac 按「一次核准三平台」→ 畫面顯示「已核准 0 則」
+    //   但 DB 裡三筆都已經是 approved（是他上一輪就核准過了）
+    //   → 「0 則」讓人以為失敗了，其實是「這批早就核准好了」
+    //
+    // ⚠️ 契約：**已核准的不放進 results**
+    //   results 的語意是「這次有處理的主貼（成功或真的失敗）」
+    //   （既有測試 group-approve-and-soft-delete.test.ts 會驗證
+    //     "已核准的那筆不該出現在 failed 清單"）
+    //   → 「早就核准」改用獨立的 alreadyApproved 清單回報
     if (job.status !== 'draft' && job.status !== 'rejected') {
       skipped += 1;
+      if (job.status === 'approved') {
+        alreadyApproved.push({
+          id: job.id,
+          platform: job.platform,
+          scheduledFor: job.scheduled_for ?? null,
+        });
+      }
       continue;
     }
 
@@ -1185,6 +1238,7 @@ export async function approveGroup(
         id: job.id,
         platform: job.platform,
         ok: false,
+        previousStatus: job.status,
         reason: check.reason,
       });
       skipped += 1;
@@ -1192,21 +1246,28 @@ export async function approveGroup(
     }
 
     try {
-      await approve(job.id, scheduledFor);
+      const updated = await approve(job.id, scheduledFor);
       approved += 1;
-      results.push({ id: job.id, platform: job.platform, ok: true });
+      results.push({
+        id: job.id,
+        platform: job.platform,
+        ok: true,
+        previousStatus: job.status,
+        scheduledFor: updated.scheduled_for ?? null,
+      });
     } catch (e) {
       results.push({
         id: job.id,
         platform: job.platform,
         ok: false,
+        previousStatus: job.status,
         reason: e instanceof Error ? e.message : String(e),
       });
       skipped += 1;
     }
   }
 
-  return { approved, skipped, results };
+  return { approved, skipped, results, alreadyApproved };
 }
 
 /**
@@ -1263,6 +1324,11 @@ export async function reschedule(
     }
     if (scheduledFor.getTime() < Date.now() - 1000) {
       throw new Error('排定時間不得早於當下');
+    }
+    // 🔴 2026-12-29：同樣要擋「未來太遠」的垃圾值（見 approve() 的說明）
+    const guard = validateScheduledFor(scheduledFor);
+    if (!guard.ok) {
+      throw new Error(guard.reason ?? '排定時間不合理');
     }
   }
 
@@ -1354,6 +1420,15 @@ export function validateForApproval(
     }
     if (scheduledFor.getTime() < Date.now() - 1000) {
       return { ok: false, reason: '排定時間不得早於當下' };
+    }
+    // 🔴 2026-12-29：加「未來時間上限」檢查
+    //   實測事故（2026-12-29）：Chrome 的 datetime-local 輸入框把「2027/1/1 08:30」
+    //   整串吃進年份段 → 值變成 0711-02-02 → 核准時被寫成 2028-02-01
+    //   → 原本只擋「早於當下」→ 垃圾值靜默進正式庫 → 貼文排到兩年後永不發
+    //   這裡是**群組核准**真正走的那條路徑（approveGroup → validateForApproval）
+    const guard = validateScheduledFor(scheduledFor);
+    if (!guard.ok) {
+      return { ok: false, reason: guard.reason ?? '排定時間不合理' };
     }
   }
 

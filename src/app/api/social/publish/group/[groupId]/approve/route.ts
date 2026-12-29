@@ -87,22 +87,47 @@ export async function POST(
     //    → 整個 route catch → 回 409 → 前端顯示紅色錯誤框
     //    → 但**前面幾筆其實已經核准並排定成功了**
     //    → Isaac 看到「核準沒成功，但排程已經有出現了」。
+    //
+    // 🔴 2026-12-29 修正：**已核准的主貼也要補跑回覆鏈**
+    //   實測事故：IG 的兩則自回覆（#5284/#5285）被人工退回（rejected），
+    //   主貼 #5283 後來核准了 → 當時只撈 draft → 撈不到 → 自回覆永遠卡住
+    //   → 現在 approveReplyChain 撈 draft + rejected，
+    //     所以「先前已核准」的主貼也要再跑一次 ensureAndApproveReplyChain
+    //     （它只動回覆鏈、不碰主貼 → 不會重複核准主貼）
     let replyCount = 0;
-    for (const r of result.results) {
-      if (!r.ok) continue;
-      // 只連帶核准**這一筆自己的**回覆鏈（不碰別的主貼）
-      // 🔴 2026-12-28：改成 ensureAndApproveReplyChain → 沒有回覆鏈會**補建**
-      //    （12-26 那批草稿就是沒有回覆鏈 → 主貼發出去也沒自回覆）
-      const replyIds = await ensureAndApproveReplyChain(r.id);
+    // 🔴 2026-12-29：本次核准的**和**先前已核准的，都要補跑回覆鏈
+    //   實測事故：IG 的兩則自回覆（#5284/#5285）被人工退回（rejected），
+    //   主貼 #5283 後來核准了 → 當時只撈 draft → 撈不到 → 自回覆永遠卡住
+    //   → ensureAndApproveReplyChain 只動回覆鏈、不碰主貼 → 可以安全地重跑
+    const replyTargets = [
+      ...result.results
+        .filter((r) => r.ok)
+        .map((r) => r.id),
+      ...(result.alreadyApproved ?? []).map((r) => r.id),
+    ];
+    for (const mainId of replyTargets) {
+      const mainJob = jobs.find((j) => j.id === mainId);
+      if (mainJob?.reply_to_job_id) continue;
+      const replyIds = await ensureAndApproveReplyChain(mainId);
       replyCount += replyIds.length;
     }
 
     const failed = result.results.filter((r) => !r.ok);
+    // 🔴 2026-12-29：「早就核准」不算失敗
+    //   實測事故：畫面顯示「已核准 0 則」→ Isaac 以為核准失敗
+    //   但其實是這批他上一輪就核准過了 → 現在要明確區分三種結果：
+    //     ① 本次核准成功
+    //     ② 先前已核准（不是錯誤）
+    //     ③ 真的被擋（才算失敗）
+    const alreadyApproved = result.alreadyApproved ?? [];
+
     return Response.json({
       ok: failed.length === 0,
       approved: result.approved,
       skipped: result.skipped,
       approvedReplies: replyCount,
+      alreadyApproved: alreadyApproved.length,
+      alreadyApprovedList: alreadyApproved,
       results: result.results,
       // ⚠️ 部分失敗要回 207 → 前端要能區分「全成功」與「部分失敗」
       ...(failed.length > 0

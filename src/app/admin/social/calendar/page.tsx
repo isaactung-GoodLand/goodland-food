@@ -28,6 +28,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 // ⭐ 2026-12-28：「已核准」狀態的單一事實來源（server + client 共用）
 import { APPROVED_STATUSES } from '@/lib/social/approved-status';
+// ⭐ 2026-12-29：排定時間的合理性檢查（單一事實來源，server + client 共用）
+import {
+  looksLikeValidScheduleInput,
+  validateScheduledFor,
+} from '@/lib/social/schedule-guard';
 
 export interface CalendarItem {
   id: number;
@@ -245,6 +250,21 @@ export default function SocialCalendarPage() {
   const [editing, setEditing] = useState<number | null>(null);
   /** 改時間的輸入值 */
   const [editValue, setEditValue] = useState<string>('');
+  // 🔴 2026-12-29：改時間的即時合理性檢查
+  //   實測事故：Chrome 的 datetime-local 分段輸入框把整串吃進年份段
+  //   → 值變成 0711-02-02 → 存進 DB 變成 2028-02-01（兩年後）
+  const editGuard = useMemo(() => {
+    if (!editValue) return { ok: false, reason: '' };
+    if (!looksLikeValidScheduleInput(editValue).ok) {
+      return {
+        ok: false,
+        reason:
+          '時間格式不正確 —— 請在「年」「月」「日」「時」「分」各欄分別輸入（不要一次打整串）',
+      };
+    }
+    const g = validateScheduledFor(new Date(editValue));
+    return { ok: g.ok, reason: g.reason ?? '' };
+  }, [editValue]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -629,8 +649,20 @@ export default function SocialCalendarPage() {
                   onChange={(e) => setEditValue(e.target.value)}
                   className="w-full rounded border border-gray-300 px-2 py-1.5 text-sm"
                 />
+                {/* 🔴 2026-12-29：即時擋掉「打字打壞」的時間
+                 *
+                 * 實測事故：Chrome 的 datetime-local 分段輸入框，
+                 * 把「2027/1/1 08:30」整串吃進年份段 → 值變成 0711-02-02
+                 * → 存進 DB 變成 2028-02-01（兩年後）→ 貼文永遠不會發
+                 * → 後端也有一道硬閘門（validateScheduledFor），這裡是提示 */}
+                {editGuard.reason && (
+                  <p className="mt-1 text-[11px] text-red-600">
+                    ⚠️ {editGuard.reason}
+                  </p>
+                )}
                 <p className="mt-2 text-[11px] text-gray-500">
-                  ⚠️ 時間不得早於當下（後端會擋）。改時間不需要重新核准。
+                  ⚠️ 時間不得早於當下、也不得晚於 1 年後（後端會擋）。
+                  改時間不需要重新核准。
                 </p>
                 <div className="mt-3 flex justify-end gap-2">
                   <button
@@ -644,7 +676,7 @@ export default function SocialCalendarPage() {
                       const it = items.find((x) => x.id === editing);
                       if (it) saveTime(it);
                     }}
-                    disabled={busyId !== null}
+                    disabled={busyId !== null || !editGuard.ok}
                     className="rounded bg-blue-600 px-3 py-1 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
                   >
                     {busyId !== null ? '儲存中…' : '儲存'}
