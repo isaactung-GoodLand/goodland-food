@@ -231,12 +231,28 @@ export async function verifyPublishedPost(
  *    舊版只讀 media_urls → 產品篇的賣場 QR 不在預期內
  *    → 發布後驗證會誤報「媒體數量不符」（實際多一張 QR）。
  */
-export function expectedMediaForJob(job: {
-  media_url?: string | null;
-  media_urls?: string[] | null;
-  media_path?: string | null;
-  qr_code_url?: string | null;
-}): { type: ExpectedMediaType; count: number } {
+export function expectedMediaForJob(
+  job: {
+    media_url?: string | null;
+    media_urls?: string[] | null;
+    media_path?: string | null;
+    qr_code_url?: string | null;
+  },
+  /**
+   * ⭐ 已由 DB 判定過的影片網址（`resolveJobMedia()` 的結果）
+   *
+   * 為什麼需要這個參數
+   * ------------------
+   * 甘田的素材走 `/api/social/media/<id>` → **沒有副檔名**。
+   * → 只看副檔名會把影片誤判成 IMAGE → 發布後驗證比對 `media_type`
+   *   就會「預期 IMAGE、實際 VIDEO」→ **成功的影片貼文被轉 needs_review**。
+   *
+   * ⚠️ 這裡刻意跟 dispatcher 的路由順序**完全對齊**：
+   *   dispatcher（Threads）：media 圖 >= 2 → CAROUSEL；影片 → VIDEO；圖 → IMAGE；→ TEXT
+   *   本函式：total >= 2 → CAROUSEL；影片 → VIDEO；total === 1 → IMAGE；→ TEXT_POST
+   */
+  knownVideoUrl?: string | null
+): { type: ExpectedMediaType; count: number } {
   const urls = (job.media_urls ?? []).filter(Boolean);
 
   // ⭐ QR Code 是「最後一張圖」→ 要算進媒體數量
@@ -245,6 +261,10 @@ export function expectedMediaForJob(job: {
   const total = urls.length + (hasQr ? 1 : 0);
 
   if (total >= 2) return { type: 'CAROUSEL_ALBUM', count: total };
+
+  // ⭐ 影片優先於圖片（影片草稿的配圖清單是空的）
+  if (knownVideoUrl) return { type: 'VIDEO', count: 1 };
+
   if (total === 1) return { type: 'IMAGE', count: 1 };
 
   const path = job.media_path ?? '';

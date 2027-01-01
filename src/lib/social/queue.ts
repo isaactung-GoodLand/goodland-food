@@ -1170,6 +1170,10 @@ export async function approveGroup(
     //    舊版只看 media_urls → 實際會發 3 張但檢查只算 2 張
     //    → 差 1 張可能剛好超上限（Threads/IG 上限 20、FB 10）
     //    → 會在發布時被 Meta 拒絕。
+    //
+    // ⭐ 2027-01-02：**影片也要算進去**（media_url 放的是影片本體）。
+    //    舊版完全沒算影片 → 一則「只有影片、沒有配圖」的草稿
+    //    在勾選 IG 時會被「需要媒體」擋掉（media_urls 是空的）→ 核准不了。
     const mostMedia = targetJobs.reduce((most, j) => {
       const jCount = (j.media_urls?.length ?? 0) + (j.qr_code_url ? 1 : 0);
       const mCount =
@@ -1177,11 +1181,18 @@ export async function approveGroup(
       return jCount > mCount ? j : most;
     }, targetJobs[0]);
 
+    // 群組裡「有影片」的那一筆（取第一個有影片的 job）
+    const videoJob = targetJobs.find(
+      (j) => !!j.media_url && !j.media_urls?.length
+    );
+
     const check = checkGroupConstraints(
       stripDraftMarker(longestCaption.caption ?? ''),
       [
         ...(mostMedia.media_urls ?? []),
         ...(mostMedia.qr_code_url ? [mostMedia.qr_code_url] : []),
+        // ⭐ 影片算一個媒體 → IG 的「必須有媒體」檢查才不會誤擋影片草稿
+        ...(videoJob?.media_url ? [videoJob.media_url] : []),
       ],
       platforms
     );

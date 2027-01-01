@@ -881,7 +881,10 @@ export async function dispatchPublishes(
         // → 驗證不過 → 轉 needs_review（不可重試），
         //   並把原因寫進 last_error → Isaac 在審核台看得到。
         if (job.platform === 'threads' && outcome.contentId) {
-          const expected = expectedMediaForJob(job);
+          // ⭐ 2026-01-02：預期媒體型別要跟 dispatcher 的實際路由一致
+          //   → 影片用 DB 判定過的網址（素材網址沒有副檔名，只看副檔名會誤判成 IMAGE）
+          const media = await resolveJobMedia(job);
+          const expected = expectedMediaForJob(job, media.video);
           const check = await verifyPublishedPost({
             threadsUserId: accountId as string,
             token,

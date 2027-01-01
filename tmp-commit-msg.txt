@@ -1,0 +1,32 @@
+fix(social): 影片（Reel）發布路徑三個實測 bug
+
+2027-01-02 實測發現：排程系統的影片發布路徑從未被端到端驗證過
+（素材只有 2 支 12/64 bytes 測試探針，9 筆 media_path 全是 jpg 且全 rejected）。
+本 commit 打通 IG Reel 通道（Meta 轉碼 FINISHED）並修掉沿路的 bug。
+
+1) Threads 影片貼文發布後被誤判 → 轉 needs_review
+   - 症狀：dispatcher 路由正確（走 VIDEO），但 verify-published-post.ts
+     的 expectedMediaForJob() 只看副檔名 → 素材網址沒副檔名
+     → 預期 IMAGE、實際 VIDEO → 成功的影片貼文被轉 needs_review。
+   - 修法：expectedMediaForJob() 加 knownVideoUrl 參數（由呼叫端傳入
+     已查 DB 判定的影片網址），dispatcher 傳 resolveJobMedia(job).video。
+     判定順序與 dispatcher 路由完全對齊：輪播 ≥2 → CAROUSEL → 影片 VIDEO
+     → 圖 IMAGE → TEXT_POST。
+   - 回歸測試：tests/social/video-verify.test.ts（6 cases，已驗證會擋住壞掉的版本）
+
+2) 群組核准擋掉「只有影片」的草稿
+   - 症狀：approveGroup() 的媒體檢查只算 media_urls + qr_code_url
+     → 完全沒算影片（media_url）→ 勾選 IG 時被 requiresMedia 擋掉 → 核准不了。
+   - 修法：把有影片的 job 的 media_url 也算進檢查清單。
+
+3) 素材上傳路徑確認無誤（sniff magic number、影片不當配圖、50MB 閘門）
+   - 審核台已支援 video/mp4 上傳與影片替換／刪除，無需改動。
+
+實測驗證（未在正式帳號留下任何貼文）：
+- 12-byte 測試探針 → container 建立成功但轉碼 ERROR 2207076（抓取失敗）
+- 118KB 真影片（1080x1920/25fps/h264/aac48k）→ 公開網址 HTTP 200
+  → container 建立成功 → status_code IN_PROGRESS → FINISHED
+- 三平台 token 皆有效（需 appsecret_proof，secret 在 meta_app_credentials 表）
+
+⚠️ dispatcher.test.ts 的 beforeAll hook timeout 60s 是既有問題
+   （在未含本改動的乾淨版上同樣失敗），與本次修改無關。
